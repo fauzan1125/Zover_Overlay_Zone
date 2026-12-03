@@ -559,6 +559,7 @@ class Application {
     else if (aType === 'tiktok_like') logDesc += ` Milestone ${alertData.count || 100} Likes tercapai!`;
     else if (aType === 'tiktok_follow') logDesc += ` Mulai Mengikuti (Follow)`;
     else if (aType.includes('sub')) logDesc += ` Telah Berlangganan (Subs)!`;
+    else if (aType.includes('superchat')) logDesc += ` kirim Super Chat ${alertData.gift || ''}!`;
 
     this.logActivity(logDesc, 'ok');
 

@@ -216,13 +216,24 @@ class TikTokConnector {
     }
   }
 
+  buildDeterministicMsgId(ts, uniqueId, comment) {
+    const input = `${ts || 0}|${String(uniqueId || '').toLowerCase()}|${String(comment || '')}`;
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `tt_${ts || 0}_${(hash >>> 0).toString(16)}`;
+  }
+
   processChatEvent(data) {
     if (!data || !data.comment) return;
 
-    const msgId = data.msgId || `tt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const rawTs = data.createTime || data.timestamp || 0;
+    const msgId = data.msgId || data.common?.msgId || this.buildDeterministicMsgId(rawTs, data.uniqueId, data.comment);
     if (this.seenMessageIds.has(msgId)) return;
     this.seenMessageIds.add(msgId);
-    if (this.seenMessageIds.size > 500) {
+    if (this.seenMessageIds.size > 2000) {
       const first = this.seenMessageIds.values().next().value;
       this.seenMessageIds.delete(first);
     }

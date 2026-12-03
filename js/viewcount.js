@@ -25,6 +25,11 @@ class ViewCountMonitor {
 
     this.timer = null;
     this.lastPoll = 0;
+    this.ytTimer = null;
+    this.ytFetching = false;
+    this.lastYtPoll = 0;
+    this.ytNextIntervalMs = 5000;
+    this.ytClientVersion = '2.20261130.00.00';
     this.liveCount = null;
     this.lastLiveUpdate = 0;
     this.vcBroadcastChannel = null;
@@ -85,12 +90,24 @@ class ViewCountMonitor {
   // Terima potongan config dari Application (dashboard & overlay).
   updateConfig(cfg = {}) {
     const prevRefresh = this.refreshMs;
+    const prevYtEnabled = this.enabled && this.platforms.youtube && !!this.sources.ytVideoInput;
+    const prevYtInput = this.sources.ytVideoInput;
+
     if (cfg.enabled !== undefined) this.enabled = !!cfg.enabled;
     if (cfg.platforms) this.platforms = Object.assign({}, this.platforms, cfg.platforms);
     if (cfg.refreshMs) this.refreshMs = parseInt(cfg.refreshMs, 10) || 30000;
     if (cfg.kickUsername !== undefined) this.sources.kickUsername = cfg.kickUsername || '';
     if (cfg.ytVideoInput !== undefined) this.sources.ytVideoInput = cfg.ytVideoInput || '';
     if (cfg.tiktokUsername !== undefined) this.sources.tiktokUsername = cfg.tiktokUsername || '';
+
+    const nowYtEnabled = this.enabled && this.platforms.youtube && !!this.sources.ytVideoInput;
+    if (!nowYtEnabled) {
+      if (this.ytTimer) { clearTimeout(this.ytTimer); this.ytTimer = null; }
+    } else if (!prevYtEnabled || prevYtInput !== this.sources.ytVideoInput) {
+      this.pollYouTube();
+    } else if (!this.ytTimer && !this.ytFetching) {
+      this.scheduleYouTubePoll(this.ytNextIntervalMs);
+    }
 
     if (prevRefresh !== this.refreshMs) this.start();
     this.render();
@@ -102,6 +119,34 @@ class ViewCountMonitor {
   start() {
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => this.poll(), this.refreshMs);
+  }
+
+  scheduleYouTubePoll(delayMs = this.ytNextIntervalMs) {
+    if (this.ytTimer) { clearTimeout(this.ytTimer); this.ytTimer = null; }
+    if (!(this.enabled && this.platforms.youtube && this.sources.ytVideoInput)) return;
+    const wait = Math.max(5000, Math.min(parseInt(delayMs, 10) || 5000, 60000));
+    this.ytTimer = setTimeout(() => this.pollYouTube(), wait);
+  }
+
+  async pollYouTube() {
+    if (this.ytFetching) return;
+    if (!(this.enabled && this.platforms.youtube && this.sources.ytVideoInput)) return;
+    if (this.ytTimer) { clearTimeout(this.ytTimer); this.ytTimer = null; }
+
+    this.ytFetching = true;
+    this.lastYtPoll = Date.now();
+    try {
+      const v = await this.fetchYouTube();
+      if (v != null) {
+        this.counts.youtube = v;
+        this.render();
+      }
+    } finally {
+      this.ytFetching = false;
+      if (this.enabled && this.platforms.youtube && this.sources.ytVideoInput) {
+        this.scheduleYouTubePoll(this.ytNextIntervalMs);
+      }
+    }
   }
 
   // Mode standalone (overlay_viewcount.html): sinkron config dari server lokal
@@ -153,8 +198,8 @@ class ViewCountMonitor {
     if (this.platforms.kick && this.sources.kickUsername) {
       tasks.push(this.fetchKick().then(v => { if (v != null) this.counts.kick = v; }));
     }
-    if (this.platforms.youtube && this.sources.ytVideoInput) {
-      tasks.push(this.fetchYouTube().then(v => { if (v != null) this.counts.youtube = v; }));
+    if (this.platforms.youtube && this.sources.ytVideoInput && !this.ytFetching && (Date.now() - this.lastYtPoll >= 4000)) {
+      tasks.push(this.pollYouTube());
     }
     if (this.platforms.tiktok && this.sources.tiktokUsername) {
       tasks.push(this.fetchTikTok().then(v => { if (v != null) this.counts.tiktok = v; }));
@@ -168,6 +213,7 @@ class ViewCountMonitor {
   async proxyGet(url) {
     try {
       const res = await fetch(`${this.proxyBase}?url=${encodeURIComponent(url)}`, {
+        cache: 'no-store',
         signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
       });
       if (!res.ok) return '';
@@ -175,6 +221,149 @@ class ViewCountMonitor {
     } catch (e) {
       return '';
     }
+  }
+
+  async proxyPost(url, bodyObj) {
+    try {
+      const res = await fetch(`${this.proxyBase}?url=${encodeURIComponent(url)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj),
+        cache: 'no-store',
+        signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
+      });
+      if (!res.ok) return '';
+      return await res.text();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  parseLocalizedNumber(raw) {
+    if (raw == null) return null;
+    const str = String(raw).trim().toLowerCase();
+    if (!str) return null;
+
+    const suffixMatch = str.match(/^([\d.,\s]+)\s*(rb|ribu|k|jt|juta|m)\b/);
+    if (suffixMatch) {
+      const numStr = suffixMatch[1].replace(/\s+/g, '').replace(',', '.');
+      const base = parseFloat(numStr);
+      if (isNaN(base)) return null;
+      const unit = suffixMatch[2];
+      const mult = (unit === 'jt' || unit === 'juta' || unit === 'm') ? 1000000 : 1000;
+      return Math.round(base * mult);
+    }
+
+    const digits = str.replace(/[^\d]/g, '');
+    if (!digits) return null;
+    const n = parseInt(digits, 10);
+    return isNaN(n) ? null : n;
+  }
+
+  extractYouTubeUpdatedMetadata(input) {
+    const empty = { found: false, isLive: false, count: null, timeoutMs: null };
+    let data = input;
+    if (typeof input === 'string') {
+      if (!input.trim()) return empty;
+      try {
+        data = JSON.parse(input);
+      } catch (e) {
+        return empty;
+      }
+    }
+    if (!data || typeof data !== 'object') return empty;
+
+    const rawTimeout = data?.continuation?.timedContinuationData?.timeoutMs
+      ?? data?.continuation?.invalidationContinuationData?.timeoutMs
+      ?? null;
+    const timeoutMs = (typeof rawTimeout === 'number' && isFinite(rawTimeout)) ? rawTimeout : null;
+
+    const actions = Array.isArray(data.actions) ? data.actions : [];
+    const viewAction = actions.find(a => a?.updateViewershipAction?.viewCount?.videoViewCountRenderer);
+    const renderer = viewAction?.updateViewershipAction?.viewCount?.videoViewCountRenderer;
+    if (!renderer) {
+      return { found: false, isLive: false, count: null, timeoutMs };
+    }
+
+    let viewText = '';
+    if (typeof renderer.viewCount?.simpleText === 'string') {
+      viewText = renderer.viewCount.simpleText;
+    } else if (Array.isArray(renderer.viewCount?.runs)) {
+      viewText = renderer.viewCount.runs.map(r => r?.text || '').join('');
+    }
+
+    const isLive = renderer.isLive === true || /(?:watching|penonton|menonton)/i.test(viewText);
+    if (!isLive) {
+      return { found: true, isLive: false, count: null, timeoutMs };
+    }
+
+    let count = null;
+    if (typeof renderer.originalViewCount === 'string' && /^\d+$/.test(renderer.originalViewCount.trim())) {
+      count = parseInt(renderer.originalViewCount.trim(), 10);
+    } else {
+      const m = viewText.match(/([\d.,\s]+(?:\s*(?:rb|ribu|k|jt|juta|m))?)\s*(?:watching|penonton|menonton)/i);
+      if (m && m[1] != null) {
+        count = this.parseLocalizedNumber(m[1]);
+      } else {
+        count = this.parseLocalizedNumber(renderer.unlabeledViewCountValue?.simpleText || renderer.extraShortViewCount?.simpleText);
+      }
+    }
+
+    return {
+      found: true,
+      isLive: true,
+      count: (typeof count === 'number' && !isNaN(count)) ? count : null,
+      timeoutMs
+    };
+  }
+
+  extractYouTubeConcurrentViewers(html) {
+    if (!html) return null;
+
+    const rendererRe = /"videoViewCountRenderer"\s*:\s*\{/g;
+    let rm;
+    while ((rm = rendererRe.exec(html)) !== null) {
+      let chunk = html.slice(rm.index, rm.index + 450);
+      const nextStop = chunk.slice(24).search(/"(?:videoActions|videoViewCountRenderer)"/);
+      if (nextStop !== -1) chunk = chunk.slice(0, 24 + nextStop);
+      if (/"isLive"\s*:\s*true\b/.test(chunk)) {
+        const orig = chunk.match(/"originalViewCount"\s*:\s*"(\d+)"/);
+        if (orig && orig[1] != null) return parseInt(orig[1], 10);
+      }
+    }
+
+    const runsRe = /"viewCount"\s*:\s*\{\s*"runs"\s*:\s*(\[[^\]]+\])/g;
+    let runsMatch;
+    while ((runsMatch = runsRe.exec(html)) !== null) {
+      let joined = '';
+      try {
+        const arr = JSON.parse(runsMatch[1]);
+        if (Array.isArray(arr)) joined = arr.map(r => r?.text || '').join('');
+      } catch (e) {
+        const texts = [...runsMatch[1].matchAll(/"text"\s*:\s*"([^"]*)"/g)];
+        joined = texts.map(t => t[1]).join('');
+      }
+      const wm = joined.match(/^([\d.,\s]+(?:\s*(?:rb|ribu|k|jt|juta|m))?)\s*(?:watching|penonton|menonton)/i)
+        || joined.match(/(.+?)\s+(?:watching|penonton|menonton)/i);
+      if (wm && wm[1] != null) {
+        const parsed = this.parseLocalizedNumber(wm[1]);
+        if (parsed != null) return parsed;
+      }
+    }
+
+    const patterns = [
+      /"viewCount"\s*:\s*\{\s*"videoViewCountRenderer"\s*:\s*\{\s*"viewCount"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+?)\s+(?:watching|penonton|menonton)"/i,
+      /"viewCount"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+?)\s+(?:watching|penonton|menonton)"/i,
+      /"concurrentViewers"\s*:\s*"(\d+)"/
+    ];
+    for (const p of patterns) {
+      const m = html.match(p);
+      if (m && m[1] != null) {
+        const parsed = this.parseLocalizedNumber(m[1]);
+        if (parsed != null) return parsed;
+      }
+    }
+    return null;
   }
 
   extractNumber(text, patterns) {
@@ -207,25 +396,71 @@ class ViewCountMonitor {
     return count != null ? count : 0;
   }
 
+  async fetchYouTubeOne(id) {
+    const raw = await this.proxyPost(
+      'https://www.youtube.com/youtubei/v1/updated_metadata?prettyPrint=false',
+      {
+        context: { client: { clientName: 'WEB', clientVersion: this.ytClientVersion } },
+        videoId: id
+      }
+    );
+    if (raw) {
+      const meta = this.extractYouTubeUpdatedMetadata(raw);
+      if (meta.found) {
+        return {
+          ok: true,
+          count: (meta.isLive && meta.count != null) ? meta.count : 0,
+          isLive: meta.isLive,
+          timeoutMs: meta.timeoutMs
+        };
+      }
+    }
+
+    const html = await this.proxyGet(`https://www.youtube.com/watch?v=${id}`);
+    if (html) {
+      const v = this.extractYouTubeConcurrentViewers(html);
+      return {
+        ok: true,
+        count: v != null ? v : 0,
+        isLive: v != null,
+        timeoutMs: null
+      };
+    }
+
+    return { ok: false, count: null, isLive: false, timeoutMs: null };
+  }
+
   async fetchYouTube() {
     const ids = this.parseYtIds(this.sources.ytVideoInput);
     if (!ids.length) return null;
+
+    const results = await Promise.all(ids.map(id => this.fetchYouTubeOne(id)));
     let total = 0;
     let anySuccess = false;
-    for (const id of ids) {
-      const html = await this.proxyGet(`https://www.youtube.com/watch?v=${id}`);
-      if (html) {
+    let anyLive = false;
+    let minLiveTimeout = null;
+
+    for (const r of results) {
+      if (r.ok) {
         anySuccess = true;
-        // "watching"/"penonton" = penonton concurrent live; pola viewCount polos
-        // adalah total views seumur hidup video, jadi dicoba belakangan
-        const v = this.extractNumber(html, [
-          /"viewCount"\s*:\s*\{\s*"simpleText"\s*:\s*"([\d.,\s]+)\s(?:watching|penonton)"/,
-          /"viewCount"\s*:\s*"(\d+)"/,
-          /"viewCount"\s*:\s*(\d+)/
-        ]);
-        if (v != null) { total += v; }
+        if (typeof r.count === 'number') total += r.count;
+      }
+      if (r.isLive) {
+        anyLive = true;
+        if (typeof r.timeoutMs === 'number' && r.timeoutMs > 0) {
+          minLiveTimeout = (minLiveTimeout == null) ? r.timeoutMs : Math.min(minLiveTimeout, r.timeoutMs);
+        }
       }
     }
+
+    if (!anySuccess) {
+      this.ytNextIntervalMs = 10000;
+    } else if (anyLive) {
+      this.ytNextIntervalMs = Math.max(5000, Math.min(minLiveTimeout || 5000, 15000));
+    } else {
+      this.ytNextIntervalMs = 15000;
+    }
+
     return anySuccess ? total : null;
   }
 

@@ -19,6 +19,12 @@ class YouTubeConnector {
     this.isPolling = false;
     this.seenMessageIds = new Set();
     this.localProxyBase = 'http://localhost:8765/proxy';
+    this.subPollTimer = null;
+    this.isSubPolling = false;
+    this.channelSubHighWater = {};
+    this.videoChannelMap = {};
+    this.seenAlertIds = new Set();
+    this.clientVersion = '2.20261130.00.00';
   }
 
   getTimeoutSignal(ms) {
@@ -87,6 +93,9 @@ class YouTubeConnector {
       const url = `https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${idsParam}&key=${this.apiKey}`;
       const res = await fetch(url);
       const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error?.message || `YouTube API HTTP ${res.status}`);
+      }
 
       let found = 0;
       if (data.items) {
@@ -104,6 +113,7 @@ class YouTubeConnector {
         this.isPolling = true;
         this.updateStatus('connected', `Terhubung ke YouTube Live Chat (API Mode, ${found} live)`);
         this.pollApiMessages();
+        this.startSubscriberPolling();
         return;
       }
       throw new Error('Live Chat ID tidak ditemukan.');
@@ -131,6 +141,11 @@ class YouTubeConnector {
       try {
         const res = await fetch(url);
         const data = await res.json();
+        if (!res.ok || data.error) {
+          console.warn('[YouTube API Poll Error]', data.error?.message || `HTTP ${res.status}`);
+          st.failCount = (st.failCount || 0) + 1;
+          return;
+        }
 
         if (data.items) {
           // fetch pertama (tanpa token) mengembalikan batch riwayat, bukan pesan baru
@@ -187,6 +202,7 @@ class YouTubeConnector {
     const label = this.videoIds.length > 1 ? `${this.videoIds.length} live` : this.videoIds[0];
     this.updateStatus('connected', `Terhubung ke YouTube Live (${label})`);
     this.pollProxyMessages();
+    this.startSubscriberPolling();
   }
 
   async testLocalProxy() {
@@ -208,9 +224,9 @@ class YouTubeConnector {
 
       if (html && html.length > 1000) {
         const st = this.states[videoId];
-        const contMatch = html.match(/"continuation"\s*:\s*"([^"]+)"/);
-        if (st && contMatch && contMatch[1]) {
-          st.continuation = contMatch[1];
+        const cont = this.extractContinuationFromHtml(html);
+        if (st && cont) {
+          st.continuation = cont;
         }
         // load pertama per video = backlog; tandai isHistory agar TTS tidak membaca komentar lama
         if (st) {
@@ -256,12 +272,8 @@ class YouTubeConnector {
             const ytData = JSON.parse(jsonStr);
             this.parseLiveChatJson(ytData);
 
-            const continuations = ytData.continuationContents?.liveChatContinuation?.continuations;
-            if (continuations && continuations.length > 0) {
-              const nextCont = continuations[0].invalidationContinuationData?.continuation ||
-                               continuations[0].timedContinuationData?.continuation;
-              if (nextCont) st.continuation = nextCont;
-            }
+            const nextCont = this.extractNextContinuation(ytData);
+            if (nextCont) st.continuation = nextCont;
             st.failCount = 0;
             return true;
           } catch (e) {
@@ -282,8 +294,8 @@ class YouTubeConnector {
         st.backlogLoaded = true;
         st.failCount = 0;
 
-        const contMatch = html.match(/"continuation"\s*:\s*"([^"]+)"/);
-        if (contMatch && contMatch[1]) st.continuation = contMatch[1];
+        const cont = this.extractContinuationFromHtml(html);
+        if (cont) st.continuation = cont;
         return true;
       } else {
         st.failCount++;
@@ -303,7 +315,7 @@ class YouTubeConnector {
         context: {
           client: {
             clientName: 'WEB',
-            clientVersion: '2.20240101.00.00'
+            clientVersion: this.clientVersion
           }
         },
         continuation: continuation
@@ -328,6 +340,160 @@ class YouTubeConnector {
     }
   }
 
+  emitAlertOnce(alertObj) {
+    if (!alertObj || !alertObj.id) return false;
+    if (this.seenAlertIds.has(alertObj.id)) return false;
+    this.seenAlertIds.add(alertObj.id);
+    if (this.seenAlertIds.size > 500) {
+      this.seenAlertIds = new Set(Array.from(this.seenAlertIds).slice(-200));
+    }
+    if (this.onAlert) this.onAlert(alertObj);
+    return true;
+  }
+
+  parseSubscriberCount(rawText) {
+    if (!rawText) return null;
+    const str = String(rawText).trim().toLowerCase();
+    if (!str || /no\s+subscrib|belum\s+ada/i.test(str)) return null;
+
+    const suffixMatch = str.match(/([\d.,\s]+)\s*(rb|ribu|k|jt|juta|m)\b/);
+    if (suffixMatch) {
+      const numStr = suffixMatch[1].replace(/\s+/g, '').replace(',', '.');
+      const base = parseFloat(numStr);
+      if (isNaN(base)) return null;
+      const unit = suffixMatch[2];
+      const mult = (unit === 'jt' || unit === 'juta' || unit === 'm') ? 1000000 : 1000;
+      return Math.round(base * mult);
+    }
+
+    const numMatch = str.match(/(\d[\d.,]*)/);
+    if (!numMatch) return null;
+    const digits = numMatch[1].replace(/[^\d]/g, '');
+    if (!digits) return null;
+    const n = parseInt(digits, 10);
+    return (isFinite(n) && n >= 0) ? n : null;
+  }
+
+  extractChannelSubscriberInfo(input) {
+    let data = input;
+    if (typeof input === 'string') {
+      if (!input.trim()) return null;
+      try {
+        data = JSON.parse(input);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (!data || typeof data !== 'object') return null;
+
+    const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents;
+    if (!Array.isArray(contents)) return null;
+
+    const sec = contents.find(c => c?.videoSecondaryInfoRenderer)?.videoSecondaryInfoRenderer;
+    const owner = sec?.owner?.videoOwnerRenderer;
+    if (!owner) return null;
+
+    const rawSubText = owner.subscriberCountText?.simpleText
+      || owner.subscriberCountText?.accessibility?.accessibilityData?.label
+      || '';
+    const count = this.parseSubscriberCount(rawSubText);
+    if (count == null) return null;
+
+    const channelId = owner.navigationEndpoint?.browseEndpoint?.browseId || '';
+    const avatar = owner.thumbnail?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
+    return { channelId, count, avatar, rawSubText };
+  }
+
+  processSubscriberSnapshot(videoId, info) {
+    if (!info || typeof info.count !== 'number' || isNaN(info.count)) return false;
+    if (info.channelId) {
+      this.videoChannelMap[videoId] = info.channelId;
+    }
+
+    const subKey = info.channelId || videoId;
+    const prev = this.channelSubHighWater[subKey];
+    if (prev === undefined) {
+      this.channelSubHighWater[subKey] = info.count;
+      return false;
+    }
+
+    if (info.count > prev) {
+      const delta = info.count - prev;
+      this.channelSubHighWater[subKey] = info.count;
+      const alertId = `yt_sub_count_${subKey}_${info.count}`;
+      return this.emitAlertOnce({
+        id: alertId,
+        type: 'yt_sub',
+        platform: 'youtube',
+        user: delta === 1 ? `Subscriber Baru (#${info.count})` : `${delta} Subscriber Baru (#${info.count})`,
+        avatar: info.avatar || 'logo_platform/youtube.png',
+        count: delta
+      });
+    }
+
+    return false;
+  }
+
+  async fetchChannelSubscriberInfo(videoId) {
+    try {
+      const nextUrl = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
+      const proxyUrl = `${this.localProxyBase}?url=${encodeURIComponent(nextUrl)}`;
+      const res = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: this.clientVersion } },
+          videoId
+        }),
+        cache: 'no-store',
+        signal: this.getTimeoutSignal(10000)
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      return this.extractChannelSubscriberInfo(text);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  startSubscriberPolling() {
+    if (this.subPollTimer) {
+      clearTimeout(this.subPollTimer);
+      this.subPollTimer = null;
+    }
+    this.pollSubscriberCounts();
+  }
+
+  async pollSubscriberCounts() {
+    if (!this.isPolling || this.videoIds.length === 0 || this.isSubPolling) return;
+
+    this.isSubPolling = true;
+    try {
+      const seenChannels = new Set();
+      const uniqueVideoIds = [];
+      for (const id of this.videoIds) {
+        const ch = this.videoChannelMap[id];
+        if (ch) {
+          if (seenChannels.has(ch)) continue;
+          seenChannels.add(ch);
+        }
+        uniqueVideoIds.push(id);
+      }
+
+      await Promise.all(uniqueVideoIds.map(async (id) => {
+        const info = await this.fetchChannelSubscriberInfo(id);
+        if (info && this.isPolling) {
+          this.processSubscriberSnapshot(id, info);
+        }
+      }));
+    } finally {
+      this.isSubPolling = false;
+      if (this.isPolling) {
+        this.subPollTimer = setTimeout(() => this.pollSubscriberCounts(), 15000);
+      }
+    }
+  }
+
   parseLiveChatJson(ytData, isHistory = false) {
     let foundAny = false;
     try {
@@ -342,15 +508,87 @@ class YouTubeConnector {
           const memberItem = renderer.liveChatMembershipItemRenderer || renderer.liveChatSponsorMessageRenderer || renderer.liveChatSubAnnouncementRenderer;
           if (memberItem) {
             const subName = memberItem.authorName?.simpleText || 'YouTube Viewer';
+            const avatar = memberItem.authorPhoto?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
             // Skip membership items from initial history load to avoid replaying old alerts.
-            if (this.onAlert && !isHistory) {
-              this.onAlert({
+            if (!isHistory) {
+              this.emitAlertOnce({
                 id: memberItem.id || `yt_sub_${String(subName).toLowerCase()}_${Math.floor(Date.now() / 10000)}`,
                 type: 'yt_sub',
                 platform: 'youtube',
-                user: subName
+                user: subName,
+                avatar
               });
             }
+          }
+
+          const giftSub = renderer.liveChatSponsorshipsGiftPurchaseAnnouncementRenderer;
+          if (giftSub) {
+            const hdr = giftSub.header?.liveChatSponsorshipsHeaderRenderer;
+            const user = hdr?.authorName?.simpleText || 'YouTube Member';
+            const avatar = hdr?.authorPhoto?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
+            const comment = hdr?.primaryText?.runs?.map(r => r.text || '').join('') || 'Gifted channel membership';
+            if (!isHistory) {
+              this.emitAlertOnce({
+                id: giftSub.id || `yt_giftsub_${String(user).toLowerCase()}_${Math.floor(Date.now() / 10000)}`,
+                type: 'yt_sub',
+                platform: 'youtube',
+                user,
+                avatar,
+                comment
+              });
+            }
+          }
+
+          const redeemSub = renderer.liveChatSponsorshipsGiftRedemptionAnnouncementRenderer;
+          if (redeemSub) {
+            const user = redeemSub.authorName?.simpleText || 'YouTube Member';
+            const avatar = redeemSub.authorPhoto?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
+            const comment = redeemSub.message?.runs?.map(r => r.text || '').join('') || 'Received a gifted membership';
+            if (!isHistory) {
+              this.emitAlertOnce({
+                id: redeemSub.id || `yt_redeemsub_${String(user).toLowerCase()}_${Math.floor(Date.now() / 10000)}`,
+                type: 'yt_sub',
+                platform: 'youtube',
+                user,
+                avatar,
+                comment
+              });
+            }
+          }
+
+          const paidItem = renderer.liveChatPaidMessageRenderer;
+          if (paidItem && !isHistory) {
+            const user = paidItem.authorName?.simpleText || 'YouTube Viewer';
+            const amount = paidItem.purchaseAmountText?.simpleText || 'Super Chat';
+            const avatar = paidItem.authorPhoto?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
+            const comment = paidItem.message?.runs?.map(r => r.text || r.emoji?.shortcuts?.[0] || '').join('') || '';
+            this.emitAlertOnce({
+              id: paidItem.id ? `yt_sc_${paidItem.id}` : `yt_sc_${String(user).toLowerCase()}_${amount}_${Math.floor(Date.now() / 10000)}`,
+              type: 'yt_superchat',
+              platform: 'youtube',
+              user,
+              avatar,
+              gift: amount,
+              count: 1,
+              comment
+            });
+          }
+
+          const stickerItem = renderer.liveChatPaidStickerRenderer;
+          if (stickerItem && !isHistory) {
+            const user = stickerItem.authorName?.simpleText || 'YouTube Viewer';
+            const amount = stickerItem.purchaseAmountText?.simpleText || 'Super Sticker';
+            const avatar = stickerItem.authorPhoto?.thumbnails?.[0]?.url || 'logo_platform/youtube.png';
+            this.emitAlertOnce({
+              id: stickerItem.id ? `yt_ss_${stickerItem.id}` : `yt_ss_${String(user).toLowerCase()}_${amount}_${Math.floor(Date.now() / 10000)}`,
+              type: 'yt_superchat',
+              platform: 'youtube',
+              user,
+              avatar,
+              gift: amount,
+              count: 1,
+              comment: 'Super Sticker'
+            });
           }
 
           const item = renderer.liveChatTextMessageRenderer || renderer.liveChatPaidMessageRenderer;
@@ -363,19 +601,87 @@ class YouTubeConnector {
     return foundAny;
   }
 
+  extractYtInitialData(html) {
+    if (!html) return null;
+    const marker = /(?:window\["ytInitialData"\]|var\s+ytInitialData|ytInitialData)\s*=\s*/g;
+    let m;
+    while ((m = marker.exec(html)) !== null) {
+      const start = html.indexOf('{', m.index + m[0].length);
+      if (start === -1) continue;
+
+      let depth = 0;
+      let inString = false;
+      let escape = false;
+      for (let i = start; i < html.length; i++) {
+        const ch = html[i];
+        if (inString) {
+          if (escape) {
+            escape = false;
+          } else if (ch === '\\') {
+            escape = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(html.slice(start, i + 1));
+            } catch (e) {
+              break;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  pickContinuationToken(continuations) {
+    if (!Array.isArray(continuations)) return null;
+    for (const c of continuations) {
+      if (!c) continue;
+      const token = c.invalidationContinuationData?.continuation ||
+                    c.timedContinuationData?.continuation ||
+                    c.reloadContinuationData?.continuation;
+      if (token) return token;
+    }
+    return null;
+  }
+
+  extractNextContinuation(ytData) {
+    const continuations = ytData?.continuationContents?.liveChatContinuation?.continuations ||
+                          ytData?.contents?.liveChatRenderer?.continuations;
+    return this.pickContinuationToken(continuations);
+  }
+
+  extractContinuationFromHtml(html) {
+    if (!html) return null;
+    const ytData = this.extractYtInitialData(html);
+    const fromData = this.extractNextContinuation(ytData);
+    if (fromData) return fromData;
+
+    const typedMatch = html.match(/"(?:invalidationContinuationData|timedContinuationData|reloadContinuationData)"\s*:\s*\{[^}]*"continuation"\s*:\s*"([^"]+)"/);
+    if (typedMatch && typedMatch[1]) return typedMatch[1];
+
+    const fallbackMatch = html.match(/"continuation"\s*:\s*"([^"]+)"/);
+    return fallbackMatch ? fallbackMatch[1] : null;
+  }
+
   parseLiveChatHtml(html, isHistory = false) {
     if (!html) return false;
     let foundAny = false;
 
-    // Try structured JSON Parse via ytInitialData
+    // Try structured JSON Parse via balanced-brace ytInitialData
     try {
-      const match = html.match(/window\["ytInitialData"\]\s*=\s*({.*?});/s) ||
-                    html.match(/var ytInitialData\s*=\s*({.*?});/s) ||
-                    html.match(/ytInitialData\s*=\s*({.*?});/s);
-      if (match && match[1]) {
-        const ytData = JSON.parse(match[1]);
-        if (this.parseLiveChatJson(ytData, isHistory)) foundAny = true;
-      }
+      const ytData = this.extractYtInitialData(html);
+      if (ytData && this.parseLiveChatJson(ytData, isHistory)) foundAny = true;
     } catch (err) {
       console.warn('[YouTube Parse Error]', err);
     }
@@ -451,9 +757,17 @@ class YouTubeConnector {
   disconnect() {
     this.isPolling = false;
     if (this.pollTimer) clearTimeout(this.pollTimer);
+    if (this.subPollTimer) {
+      clearTimeout(this.subPollTimer);
+      this.subPollTimer = null;
+    }
+    this.isSubPolling = false;
     this.videoIds = [];
     this.states = {};
+    this.channelSubHighWater = {};
+    this.videoChannelMap = {};
     this.seenMessageIds = new Set();
+    this.seenAlertIds = new Set();
     this.updateStatus('disconnected', 'Terputus dari YouTube');
   }
 

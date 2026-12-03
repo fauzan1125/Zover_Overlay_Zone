@@ -398,6 +398,15 @@
       if (t.includes('gift')) return cfgObj.tiktok_gift || {};
       if (t.includes('like')) return cfgObj.tiktok_like || {};
       if (t.includes('follow')) return cfgObj.tiktok_follow || {};
+      if (t.includes('superchat') || t.includes('donate')) {
+        if (cfgObj.yt_superchat) return cfgObj.yt_superchat;
+        return {
+          enabled: cfgObj.yt_sub?.enabled !== false,
+          title: 'TERIMA KASIH {user} SUPER CHAT {gift}',
+          soundUrl: (this.options.rules && this.options.rules.donation && this.options.rules.donation.soundUrl) || 'media/alerts/kaching-sound-fx.mp3',
+          videoUrl: cfgObj.yt_sub?.videoUrl || ''
+        };
+      }
       if (t.includes('sub')) {
         if (p.includes('kick')) return cfgObj.kick_sub || cfgObj.yt_sub || {};
         return cfgObj.yt_sub || cfgObj.kick_sub || {};
@@ -437,7 +446,7 @@
       const alertCfg = this.getAlertConfig(aType, pName);
       if (alertCfg.enabled === false) return;
 
-      const isMajor = aType.includes('gift') || aType.includes('sub') || aType.includes('donate');
+      const isMajor = aType.includes('gift') || aType.includes('sub') || aType.includes('donate') || aType.includes('superchat');
 
       let rawTitle = alertCfg.title || (isMajor ? 'TERIMA KASIH {user} SUDAH GIFT {gift} x{count}' : 'TERIMA KASIH {user}');
       const displayGift = alertData.gift || alertData.itemName || 'Gift';
@@ -450,7 +459,7 @@
 
       let soundUrl = (alertData.soundUrl || alertCfg.soundUrl || '').trim();
       if (!soundUrl && this.options.rules) {
-        const ruleKey = aType.includes('gift') ? 'gift' : (aType.includes('sub') ? 'donation' : (aType.includes('like') ? 'like' : (aType.includes('follow') ? 'follow' : '')));
+        const ruleKey = aType.includes('gift') ? 'gift' : ((aType.includes('sub') || aType.includes('superchat') || aType.includes('donate')) ? 'donation' : (aType.includes('like') ? 'like' : (aType.includes('follow') ? 'follow' : '')));
         if (ruleKey && this.options.rules[ruleKey] && this.options.rules[ruleKey].soundUrl) {
           soundUrl = this.options.rules[ruleKey].soundUrl;
         }
@@ -546,7 +555,13 @@
 
       if (this.dom.tag) {
         this.dom.tag.style.display = 'inline-block';
-        this.dom.tag.textContent = alertItem.isMajor ? 'GIFT' : alertItem.type.replace('tiktok_', '').toUpperCase();
+        const t = alertItem.type || '';
+        let tagText = t.replace(/^(?:tiktok|yt|kick)_/, '').toUpperCase();
+        if (t.includes('sub')) tagText = 'SUBS';
+        else if (t.includes('superchat')) tagText = 'SUPER CHAT';
+        else if (t.includes('donate')) tagText = 'DONATE';
+        else if (t.includes('gift')) tagText = 'GIFT';
+        this.dom.tag.textContent = tagText;
         this.dom.tag.className = 'island-tag accented';
       }
 

@@ -137,6 +137,16 @@ class MbakGoogleTTS {
     // isHistory dicek di mesin, bukan hanya di app.js, agar semua konsumen ikut kebal backlog
     if (!this.enabled || !chatData || !chatData.message || chatData.isHistory) return;
 
+    // Abaikan pesan basi (> 30 detik) agar tidak terjadi replay/penumpukan saat antrean padat
+    if (!chatData.isTest && chatData.timestamp != null) {
+      const ts = chatData.timestamp instanceof Date
+        ? chatData.timestamp.getTime()
+        : (typeof chatData.timestamp === 'number' ? chatData.timestamp : Date.parse(chatData.timestamp));
+      if (Number.isFinite(ts) && ts > 0 && (Date.now() - ts > 30000)) {
+        return;
+      }
+    }
+
     // Deduplikasi UUIDv4 / ID pesan unik (FR-06)
     if (chatData.id && this.isDuplicateEvent(chatData.id)) {
       return;
