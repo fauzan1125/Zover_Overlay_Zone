@@ -87,8 +87,8 @@
         "sort_order": 1,
         "show_logo": true,
         "logo_url": "media/alerts/default_logo.png",
-        "text_line_1": "Cari web top up game , suntik medsos",
-        "text_line_2": "paket data, software premium ?",
+        "text_line_1": "Selamat datang di live stream!",
+        "text_line_2": "Jangan lupa like, follow, dan subscribe",
         "duration_ms": 3000,
         "is_active": true
       },
@@ -97,8 +97,8 @@
         "sort_order": 2,
         "show_logo": true,
         "logo_url": "media/alerts/default_logo.png",
-        "text_line_1": "Ke wiboostore aja link:",
-        "text_line_2": "https://www.wiboostore.com/",
+        "text_line_1": "Follow sosial media kami",
+        "text_line_2": "@channelkamu",
         "duration_ms": 3000,
         "is_active": true
       },
@@ -107,8 +107,8 @@
         "sort_order": 3,
         "show_logo": false,
         "logo_url": "",
-        "text_line_1": "Subathon",
-        "text_line_2": "1k=1menit",
+        "text_line_1": "Terima kasih sudah menonton",
+        "text_line_2": "Nikmati siaran langsung hari ini",
         "duration_ms": 3500,
         "is_active": true
       },
@@ -117,8 +117,8 @@
         "sort_order": 4,
         "show_logo": false,
         "logo_url": "",
-        "text_line_1": "Lets go",
-        "text_line_2": "",
+        "text_line_1": "ZoVer Overlay v3.0",
+        "text_line_2": "Multi-Chat & Stream Alert Hub",
         "duration_ms": 3000,
         "is_active": true
       }
@@ -129,7 +129,7 @@
     "position": "top-center",
     "theme": "iphone17-dark",
     "showIdlePill": true,
-    "idleText": "@lazuri1125",
+    "idleText": "@channelkamu",
     "enableChat": true,
     "chatDisplayMs": 4500,
     "maxQueueSize": 50,

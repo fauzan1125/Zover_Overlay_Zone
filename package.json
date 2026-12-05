@@ -1,6 +1,6 @@
 {
   "name": "chat_yt_kick_tiktok",
-  "version": "2.4.0",
+  "version": "3.0.0",
   "description": "ZoVer Multi-Chat Overlay & TikTok Live Native Connector",
   "main": "server.js",
   "scripts": {

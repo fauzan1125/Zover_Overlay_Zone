@@ -33,6 +33,7 @@ antislop.md
 superpowers-main/
 .gemini/
 ZoVer_Antigravity_Context.md
+ZoVer_Antigravity_Context*.md
 ZoVer_Muse_Review*.md
 scratch/
 
@@ -55,10 +56,29 @@ migrasi_zover*.txt
 zover.exe
 
 # Installer output and Inno Setup artifacts
+ZoVer_Installer_*.exe
+*.exe
+!ZoVer.exe
+!bin/zover_engine.exe
 installer_output/
 Output/
 *.is-tmp
 *.iss.bak
+
+# Landing page — repo / folder terpisah, JANGAN masuk ke repo ZoVer
+landing-page/
+website/
+landing/
+.vercel/
+.next/
+dist/
+out/
+
+# Node portable yang di-bundle installer (di-build / di-download saat build, bukan source)
+node-portable/
+runtime/node/
+node/
+nodejs/
 
 # Transient scratch audio and local test dumps
 test.mp3
