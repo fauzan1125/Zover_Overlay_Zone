@@ -16,6 +16,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 mod ws_hub;
 mod sidecar_manager;
 mod api;
+mod updater;
 
 use ws_hub::{ws_handler, tiktok_worker_ws_handler, tiktok_client_ws_handler, AppState};
 use sidecar_manager::SidecarManager;
@@ -46,6 +47,9 @@ async fn main() {
     let sidecar = SidecarManager::new(&worker_auth_token);
     sidecar.run_watchdog().await;
 
+    // Cek pembaruan ZoVer di GitHub Releases saat startup dan tiap 6 jam
+    updater::start_background_checker();
+
     // CORS ketat localhost-only + middleware guard Origin/Host (anti-DNS rebinding & cross-site fetch)
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
@@ -68,6 +72,8 @@ async fn main() {
         .route("/api/claim", get(api::claim_audio).post(api::claim_audio))
         .route("/proxy", get(api::proxy_handler).post(api::proxy_handler))
         .route("/api/upload", axum::routing::post(api::upload_handler))
+        .route("/api/update/check", get(updater::check_update_handler))
+        .route("/api/update/install", axum::routing::post(updater::install_update_handler))
         .fallback(static_asset_handler)
         .layer(middleware::from_fn(local_origin_guard))
         .layer(cors)

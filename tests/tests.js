@@ -1208,6 +1208,12 @@
     runner.assertEqual('App: Overlay mode does not re-broadcast live chat to other windows', overlayChatBroadcasts, 0);
     runner.assertEqual('App: Overlay mode does not re-broadcast alerts to other windows', overlayAlertBroadcasts, 0);
 
+    // 9.7 Auto-update banner visibility logic (shouldShowUpdateBanner)
+    runner.assert('App: shouldShowUpdateBanner shows banner when newer version available', shouldShowUpdateBanner({ update_available: true, latest_version: '3.1.0', offline: false }, '') === true);
+    runner.assert('App: shouldShowUpdateBanner hides banner when version is skipped', shouldShowUpdateBanner({ update_available: true, latest_version: '3.1.0', offline: false }, '3.1.0') === false);
+    runner.assert('App: shouldShowUpdateBanner shows banner again when newer version beats skipped', shouldShowUpdateBanner({ update_available: true, latest_version: '3.2.0', offline: false }, '3.1.0') === true);
+    runner.assert('App: shouldShowUpdateBanner hides banner when offline or up to date', shouldShowUpdateBanner({ update_available: false, latest_version: '3.0.0', offline: true }, '') === false);
+
     logBox.remove();
     console.groupEnd();
   }

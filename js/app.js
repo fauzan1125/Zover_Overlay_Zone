@@ -5,6 +5,18 @@
 
 
 
+function shouldShowUpdateBanner(info, skippedVersion) {
+  if (!info || info.offline === true || info.update_available !== true) {
+    return false;
+  }
+  const latest = String(info.latest_version || '').trim();
+  if (!latest) return false;
+  if (skippedVersion && String(skippedVersion).trim() === latest) {
+    return false;
+  }
+  return true;
+}
+
 class Application {
   constructor(isOverlayMode, isChalertMode = false) {
     this.isOverlayMode = isOverlayMode;
@@ -317,6 +329,7 @@ class Application {
         this.updateUIFromConfig();
         this.renderRunningTextSlideCards();
         this.syncTikfinity();
+        this.initAutoUpdater();
       } else {
         // If in OBS Overlay mode, poll the backend config every 5 seconds to sync settings live
         setInterval(() => this.pollOverlayConfig(), 5000);
@@ -721,7 +734,7 @@ class Application {
     } catch (err) {
       console.warn('[Upload Error]', err);
       if (statusEl) {
-        statusEl.innerHTML = `<span style="color:#ff3333"><i class="bi bi-exclamation-triangle-fill"></i> Gagal mengunggah: ${err.message}. Pastikan server.ps1 berjalan.</span>`;
+        statusEl.innerHTML = `<span style="color:#ff3333"><i class="bi bi-exclamation-triangle-fill"></i> Gagal mengunggah: ${err.message}. Pastikan ZoVer.exe sedang berjalan.</span>`;
       }
     } finally {
       this._uploadingFlags[statusElementId] = false;
@@ -2055,6 +2068,153 @@ class Application {
 
     this.logActivity(`[Chalert Sim] Mengirim uji coba: ${type.toUpperCase()}`, 'info');
   }
+
+  getUpdateApiBaseUrl() {
+    if (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null' && !window.location.origin.startsWith('file:')) {
+      return window.location.origin;
+    }
+    return 'http://127.0.0.1:8765';
+  }
+
+  initAutoUpdater() {
+    if (this.isOverlayMode || this._updaterInitialized || typeof fetch !== 'function') {
+      return;
+    }
+    this._updaterInitialized = true;
+    this._updateDismissedThisSession = false;
+    this._latestUpdateInfo = null;
+    this._updateSkipStorageKey = 'zover_skipped_update_version';
+
+    const banner = document.getElementById('update-banner');
+    const btnNow = document.getElementById('btn-update-now');
+    const btnLater = document.getElementById('btn-update-later');
+    const btnSkip = document.getElementById('btn-update-skip');
+    const statusEl = document.getElementById('update-banner-status');
+
+    if (btnLater) {
+      btnLater.addEventListener('click', () => {
+        this._updateDismissedThisSession = true;
+        if (banner) banner.hidden = true;
+      });
+    }
+
+    if (btnSkip) {
+      btnSkip.addEventListener('click', () => {
+        const ver = this._latestUpdateInfo && this._latestUpdateInfo.latest_version;
+        if (ver) {
+          try {
+            localStorage.setItem(this._updateSkipStorageKey, ver);
+          } catch (_) {}
+        }
+        this._updateDismissedThisSession = true;
+        if (banner) banner.hidden = true;
+      });
+    }
+
+    if (btnNow) {
+      btnNow.addEventListener('click', async () => {
+        const info = this._latestUpdateInfo;
+        if (!info) return;
+
+        if (!info.installer_url) {
+          if (info.release_url && typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(info.release_url, '_blank', 'noopener,noreferrer');
+          }
+          return;
+        }
+
+        btnNow.disabled = true;
+        if (btnLater) btnLater.disabled = true;
+        if (btnSkip) btnSkip.disabled = true;
+        if (statusEl) {
+          statusEl.classList.remove('is-error');
+          statusEl.textContent = 'Mengunduh installer pembaruan...';
+        }
+
+        try {
+          const res = await fetch(`${this.getUpdateApiBaseUrl()}/api/update/install`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              installer_url: info.installer_url,
+              installer_name: info.installer_name || ''
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          if (statusEl) {
+            statusEl.classList.remove('is-error');
+            statusEl.textContent = data.message || 'Installer siap. ZoVer akan ditutup sebentar untuk melanjutkan pembaruan.';
+          }
+        } catch (err) {
+          if (statusEl) {
+            statusEl.classList.add('is-error');
+            statusEl.textContent = `Gagal mengunduh update: ${err.message}`;
+          }
+          btnNow.disabled = false;
+          if (btnLater) btnLater.disabled = false;
+          if (btnSkip) btnSkip.disabled = false;
+        }
+      });
+    }
+
+    this.checkForUpdates(false);
+    setInterval(() => this.checkForUpdates(false), 6 * 60 * 60 * 1000);
+  }
+
+  async checkForUpdates(force = false) {
+    if (this.isOverlayMode || typeof fetch !== 'function') return null;
+
+    try {
+      const qs = force ? '?force=1' : '';
+      const res = await fetch(`${this.getUpdateApiBaseUrl()}/api/update/check${qs}`, { cache: 'no-store' });
+      if (!res.ok) return null;
+
+      const info = await res.json();
+      this._latestUpdateInfo = info;
+
+      const brandVer = document.getElementById('app-brand-version');
+      if (brandVer && info.current_version) {
+        brandVer.textContent = `v${info.current_version}`;
+      }
+
+      let skippedVersion = '';
+      try {
+        skippedVersion = localStorage.getItem(this._updateSkipStorageKey || 'zover_skipped_update_version') || '';
+      } catch (_) {}
+
+      const banner = document.getElementById('update-banner');
+      const titleEl = document.getElementById('update-banner-title');
+      const statusEl = document.getElementById('update-banner-status');
+      const changelogEl = document.getElementById('btn-update-changelog');
+      const btnNow = document.getElementById('btn-update-now');
+
+      if (!this._updateDismissedThisSession && shouldShowUpdateBanner(info, skippedVersion)) {
+        if (titleEl) {
+          titleEl.textContent = `ZoVer v${info.latest_version} tersedia`;
+        }
+        if (statusEl) {
+          statusEl.classList.remove('is-error');
+          statusEl.textContent = `Versi terpasang v${info.current_version}`;
+        }
+        if (changelogEl && info.release_url) {
+          changelogEl.href = info.release_url;
+        }
+        if (btnNow) {
+          btnNow.textContent = info.installer_url ? 'Update' : 'Unduh Rilis';
+        }
+        if (banner) banner.hidden = false;
+      } else if (banner) {
+        banner.hidden = true;
+      }
+
+      return info;
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 function initApp() {
@@ -2067,7 +2227,7 @@ function initApp() {
       warningEl = document.createElement('div');
       warningEl.id = 'file-protocol-warning';
       warningEl.style.cssText = 'position:fixed; top:0; left:0; right:0; z-index:999999; background:#dc2626; color:#ffffff; padding:10px 16px; text-align:center; font-family:"Geist", -apple-system, sans-serif; font-size:13px; font-weight:600; box-shadow:0 4px 12px rgba(0,0,0,0.5);';
-      warningEl.innerHTML = 'Aplikasi dibuka via file:// — Mohon jalankan START_SERVER.bat lalu buka <a href="http://localhost:8765" style="color:#ffffff; text-decoration:underline; font-weight:700;">http://localhost:8765</a>';
+      warningEl.innerHTML = 'Aplikasi dibuka via file://. Jalankan ZoVer.exe lalu buka <a href="http://127.0.0.1:8765" style="color:#ffffff; text-decoration:underline; font-weight:700;">http://127.0.0.1:8765</a>';
       document.body.prepend(warningEl);
     } else if (warningEl) {
       warningEl.style.display = 'block';

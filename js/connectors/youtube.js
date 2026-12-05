@@ -190,7 +190,7 @@ class YouTubeConnector {
 
     if (!proxyAvailable) {
       this.updateStatus('disconnected',
-        '⚠️ Server lokal belum jalan! Jalankan server.ps1 dulu: klik kanan > Run with PowerShell');
+        'Proxy lokal tidak merespons. Pastikan ZoVer.exe berjalan dan koneksi internet aktif.');
       return;
     }
 
@@ -206,13 +206,17 @@ class YouTubeConnector {
   }
 
   async testLocalProxy() {
-    try {
-      const testUrl = `${this.localProxyBase}?url=${encodeURIComponent('https://www.youtube.com/robots.txt')}`;
-      const res = await fetch(testUrl, { signal: this.getTimeoutSignal(3000) });
-      return res.ok;
-    } catch (e) {
-      return false;
+    const testUrl = `${this.localProxyBase}?url=${encodeURIComponent('https://www.youtube.com/robots.txt')}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(testUrl, { signal: this.getTimeoutSignal(8000) });
+        if (res.ok) return true;
+      } catch (e) {}
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
     }
+    return false;
   }
 
   async fetchInitialChatPage(videoId) {

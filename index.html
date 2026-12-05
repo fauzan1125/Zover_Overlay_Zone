@@ -28,7 +28,7 @@
 <body>
 
   <div id="file-protocol-warning" style="display:none; position:fixed; top:0; left:0; right:0; z-index:999999; background:#dc2626; color:#ffffff; padding:10px 16px; text-align:center; font-family:'Geist', -apple-system, sans-serif; font-size:13px; font-weight:600; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
-    Aplikasi dibuka via file:// — Mohon jalankan START_SERVER.bat lalu buka <a href="http://localhost:8765" style="color:#ffffff; text-decoration:underline; font-weight:700;">http://localhost:8765</a>
+    Aplikasi dibuka via file://. Jalankan ZoVer.exe lalu buka <a href="http://127.0.0.1:8765" style="color:#ffffff; text-decoration:underline; font-weight:700;">http://127.0.0.1:8765</a>
   </div>
 
   <!-- ==========================================================================
@@ -46,7 +46,7 @@
         <div class="d-flex flex-column justify-content-center">
           <div class="brand-title">
             <span>ZoVer</span>
-            <span class="brand-version">v2.4</span>
+            <span class="brand-version" id="app-brand-version">v3.0</span>
           </div>
           <div class="brand-sub">Live Stream Engine</div>
         </div>
@@ -187,6 +187,23 @@
           </div>
         </div>
       </header>
+
+      <!-- UPDATE NOTIFICATION BANNER (Non-intrusive, hidden by default) -->
+      <div id="update-banner" class="update-banner" role="region" aria-label="Pembaruan ZoVer" hidden>
+        <div class="update-banner-info">
+          <span class="update-banner-dot" aria-hidden="true"></span>
+          <div class="update-banner-copy">
+            <strong id="update-banner-title" class="update-banner-title">ZoVer versi baru tersedia</strong>
+            <span id="update-banner-status" class="update-banner-status"></span>
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <a id="btn-update-changelog" class="update-btn update-btn-ghost" href="https://github.com/fauzan1125/Zover_Overlay_Zone/releases" target="_blank" rel="noopener noreferrer">Lihat perubahan</a>
+          <button id="btn-update-now" class="update-btn update-btn-primary" type="button">Update</button>
+          <button id="btn-update-later" class="update-btn update-btn-ghost" type="button">Nanti</button>
+          <button id="btn-update-skip" class="update-btn update-btn-muted" type="button">Skip versi ini</button>
+        </div>
+      </div>
 
       <!-- CONTENT BODY -->
       <main class="mc-content-body">
