@@ -1,6 +1,8 @@
 use axum::{
     body::Body,
-    http::{header, Response, StatusCode, Uri},
+    extract::Request,
+    http::{header, HeaderValue, Method, Response, StatusCode, Uri},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::get,
     Router,
@@ -9,7 +11,7 @@ use rust_embed::RustEmbed;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 mod ws_hub;
 mod sidecar_manager;
@@ -44,6 +46,17 @@ async fn main() {
     let sidecar = SidecarManager::new(&worker_auth_token);
     sidecar.run_watchdog().await;
 
+    // CORS ketat localhost-only + middleware guard Origin/Host (anti-DNS rebinding & cross-site fetch)
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            origin.to_str().map(is_local_origin).unwrap_or(false)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-filename"),
+        ]);
+
     // Routing
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -53,10 +66,11 @@ async fn main() {
         .route("/api/config", get(api::get_config).post(api::post_config))
         .route("/api/events", get(api::get_events).post(api::post_events))
         .route("/api/claim", get(api::claim_audio).post(api::claim_audio))
-        .route("/proxy", get(api::proxy_handler))
+        .route("/proxy", get(api::proxy_handler).post(api::proxy_handler))
         .route("/api/upload", axum::routing::post(api::upload_handler))
         .fallback(static_asset_handler)
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(local_origin_guard))
+        .layer(cors)
         .with_state(app_state);
 
     // Kunci ketat binding pada IPv4 127.0.0.1:8765
@@ -87,6 +101,42 @@ async fn main() {
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("[ZoVer] Server terhenti dengan galat: {}", e);
     }
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    o == "http://localhost:8765" || o == "http://127.0.0.1:8765" || o == "null"
+}
+
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost:8765" || h == "127.0.0.1:8765" || h == "localhost" || h == "127.0.0.1"
+}
+
+async fn local_origin_guard(req: Request, next: Next) -> Response<Body> {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let valid = origin.to_str().map(is_local_origin).unwrap_or(false);
+        if !valid {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("403 Forbidden: Non-local Origin"))
+                .unwrap();
+        }
+    }
+
+    if let Some(host) = req.headers().get(header::HOST) {
+        let valid = host.to_str().map(is_local_host).unwrap_or(false);
+        if !valid {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("403 Forbidden: Invalid Host"))
+                .unwrap();
+        }
+    }
+
+    next.run(req).await
 }
 
 fn open_browser(url: &str) {
@@ -149,4 +199,28 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(format!("404 Not Found: {}", path)))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_origin_allows_loopback_and_rejects_remote_sites() {
+        assert!(is_local_origin("http://localhost:8765"));
+        assert!(is_local_origin("http://127.0.0.1:8765"));
+        assert!(is_local_origin("null"));
+        assert!(!is_local_origin("https://evil.com"));
+        assert!(!is_local_origin("http://localhost:3000"));
+        assert!(!is_local_origin("http://192.168.1.10:8765"));
+    }
+
+    #[test]
+    fn local_host_allows_loopback_and_rejects_dns_rebinding() {
+        assert!(is_local_host("127.0.0.1:8765"));
+        assert!(is_local_host("localhost:8765"));
+        assert!(is_local_host("LOCALHOST:8765"));
+        assert!(!is_local_host("evil.localhost:8765"));
+        assert!(!is_local_host("attacker.com:8765"));
+    }
 }

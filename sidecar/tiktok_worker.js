@@ -114,19 +114,34 @@ async function stopTikTokSession(emitStatus = true) {
   }
 }
 
+function buildDeterministicMsgId(ts, uniqueId, comment) {
+  const input = `${ts || 0}|${String(uniqueId || '').toLowerCase()}|${String(comment || '')}`;
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `tt_${ts || 0}_${(hash >>> 0).toString(16)}`;
+}
+
 function handleTikliveEvent(ev) {
   if (!ev || !ev.type) return;
 
   switch (ev.type) {
-    case 'chat':
+    case 'chat': {
+      const ts = ev.timestamp || ev.createTime || Date.now();
+      const uniqueId = ev.user?.uniqueId || '';
+      const comment = ev.comment || '';
+      const stableId = ev.msgId || ev.common?.msgId || buildDeterministicMsgId(ts, uniqueId, comment);
       sendToHub({
         type: 'chat',
         platform: 'tiktok',
         data: {
-          msgId: ev.msgId || `tt_${ev.timestamp || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          uniqueId: ev.user?.uniqueId || '',
+          msgId: stableId,
+          createTime: ts,
+          uniqueId,
           nickname: ev.user?.nickname || ev.user?.uniqueId || 'Penonton TikTok',
-          comment: ev.comment || '',
+          comment,
           profilePictureUrl: ev.user?.profilePictureUrl || '',
           isModerator: Boolean(ev.user?.isModerator),
           isSubscriber: Boolean(ev.user?.isSubscriber),
@@ -134,6 +149,7 @@ function handleTikliveEvent(ev) {
         }
       });
       break;
+    }
 
     case 'gift':
       sendToHub({

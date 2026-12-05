@@ -1,7 +1,7 @@
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -216,9 +216,55 @@ pub struct ProxyQuery {
     pub url: Option<String>,
 }
 
+fn build_proxy_curl_args(
+    method: &Method,
+    target: &Url,
+    host: &str,
+    content_type: Option<&str>,
+    has_body: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-s".to_string(),
+        "-L".to_string(),
+        "--max-time".to_string(),
+        "12".to_string(),
+        "-A".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+        "-H".to_string(),
+        "Accept-Language: en-US,en;q=0.9".to_string(),
+    ];
+
+    if host.ends_with("youtube.com") {
+        args.push("-H".to_string());
+        args.push(format!("Cookie: {}", YOUTUBE_COOKIES));
+    }
+
+    if *method == Method::POST {
+        args.push("-X".to_string());
+        args.push("POST".to_string());
+        if let Some(ct) = content_type {
+            args.push("-H".to_string());
+            args.push(format!("Content-Type: {}", ct));
+        } else if has_body {
+            args.push("-H".to_string());
+            args.push("Content-Type: application/json".to_string());
+        }
+        if has_body {
+            args.push("--data-binary".to_string());
+            args.push("@-".to_string());
+        }
+    }
+
+    args.push(target.as_str().to_string());
+    args
+}
+
 pub async fn proxy_handler(
+    method: Method,
     Query(query): Query<ProxyQuery>,
-    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    State(_state): State<Arc<AppState>>,
+    body_bytes: Bytes,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let target_url = query.url.ok_or_else(|| {
         (
@@ -249,26 +295,39 @@ pub async fn proxy_handler(
         ));
     }
 
-    let mut cmd = tokio::process::Command::new("curl.exe");
-    cmd.arg("-s")
-        .arg("-L")
-        .arg("--max-time")
-        .arg("12")
-        .arg("-A")
-        .arg("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .arg("-H")
-        .arg("Accept-Language: en-US,en;q=0.9");
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let has_body = method == Method::POST && !body_bytes.is_empty();
+    let args = build_proxy_curl_args(&method, &parsed, &host, content_type, has_body);
 
-    if host.ends_with("youtube.com") {
-        cmd.arg("-H").arg(format!("Cookie: {}", YOUTUBE_COOKIES));
+    let mut cmd = tokio::process::Command::new("curl.exe");
+    cmd.args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    if has_body {
+        cmd.stdin(std::process::Stdio::piped());
     }
 
-    cmd.arg(parsed.as_str());
-
-    let output = cmd.output().await.map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": format!("Failed to execute proxy command: {}", e)})),
+        )
+    })?;
+
+    if has_body {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&body_bytes).await;
+        }
+    }
+
+    let output = child.wait_with_output().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("Failed to await proxy command: {}", e)})),
         )
     })?;
 
@@ -284,7 +343,7 @@ pub async fn proxy_handler(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime.as_ref())
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(output.stdout))
         .unwrap())
 }
@@ -429,4 +488,35 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(input.trim())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_curl_args_for_post_forwards_method_content_type_and_stdin_body() {
+        let url = Url::parse("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat").unwrap();
+        let args = build_proxy_curl_args(&Method::POST, &url, "www.youtube.com", Some("application/json"), true);
+        assert!(args.windows(2).any(|w| w == ["-X", "POST"]));
+        assert!(args.windows(2).any(|w| w == ["-H", "Content-Type: application/json"]));
+        assert!(args.windows(2).any(|w| w == ["--data-binary", "@-"]));
+        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
+    }
+
+    #[test]
+    fn proxy_curl_args_for_get_does_not_include_post_flags() {
+        let url = Url::parse("https://kick.com/api/v2/channels/test").unwrap();
+        let args = build_proxy_curl_args(&Method::GET, &url, "kick.com", None, false);
+        assert!(!args.iter().any(|a| a == "-X" || a == "--data-binary"));
+        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
+    }
+
+    #[test]
+    fn proxy_curl_args_uses_modern_chrome_user_agent_for_youtube_live_chat() {
+        let url = Url::parse("https://www.youtube.com/live_chat?v=B0ymAhdZgaA").unwrap();
+        let args = build_proxy_curl_args(&Method::GET, &url, "www.youtube.com", None, false);
+        let ua = args.windows(2).find(|w| w[0] == "-A").map(|w| w[1].as_str()).unwrap_or("");
+        assert!(ua.contains("Chrome/"), "User-Agent must include Chrome/ so YouTube live_chat does not reject it: {}", ua);
+    }
 }

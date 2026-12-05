@@ -211,6 +211,27 @@
     runner.assertEqual('TTS: Server claim rejection resets isPlaying lock', ttsClaim.isPlaying, false);
     ttsClaim.stop();
 
+    // 1.12 Stale messages older than 30 seconds are not spoken (prevents replay pile-up)
+    const ttsAge = new MbakGoogleTTS();
+    ttsAge.playNext = () => {};
+    ttsAge.speakMessage({
+      id: 'stale_msg_1',
+      platform: 'tiktok',
+      username: 'PenontonLama',
+      message: 'pesan dua menit lalu',
+      timestamp: Date.now() - 35000
+    });
+    runner.assertEqual('TTS: Stale message older than 30s is skipped', ttsAge.queue.length, 0);
+    ttsAge.speakMessage({
+      id: 'fresh_msg_1',
+      platform: 'tiktok',
+      username: 'PenontonBaru',
+      message: 'pesan baru masuk',
+      timestamp: Date.now() - 5000
+    });
+    runner.assertEqual('TTS: Fresh message within 30s is enqueued', ttsAge.queue.length, 1);
+    ttsAge.stop();
+
     tts.stop();
     console.groupEnd();
   }
@@ -346,6 +367,120 @@
     // 3.5 Disabled ViewCount
     monitor.updateConfig({ enabled: false });
     runner.assertEqual('ViewCount: Disabled state hides bar element', bar.style.display, 'none');
+
+    // 3.6 Localized number parsing & YouTube concurrent viewers (no total-views fallback)
+    runner.assertEqual(
+      'ViewCount: parseLocalizedNumber handles rb suffix (1,2 rb)',
+      typeof monitor.parseLocalizedNumber === 'function' ? monitor.parseLocalizedNumber('1,2 rb') : null,
+      1200
+    );
+    runner.assertEqual(
+      'ViewCount: parseLocalizedNumber handles jt suffix (1.5 jt)',
+      typeof monitor.parseLocalizedNumber === 'function' ? monitor.parseLocalizedNumber('1.5 jt') : null,
+      1500000
+    );
+    const liveYtHtml = '{"viewCount":{"simpleText":"1,5 rb penonton"}}';
+    runner.assertEqual(
+      'ViewCount: extractYouTubeConcurrentViewers parses Indonesian rb penonton',
+      typeof monitor.extractYouTubeConcurrentViewers === 'function' ? monitor.extractYouTubeConcurrentViewers(liveYtHtml) : null,
+      1500
+    );
+    const endedYtHtml = '{"viewCount":"120","simpleText":"120 views"}';
+    runner.assertEqual(
+      'ViewCount: extractYouTubeConcurrentViewers does NOT fallback to total views',
+      typeof monitor.extractYouTubeConcurrentViewers === 'function' ? monitor.extractYouTubeConcurrentViewers(endedYtHtml) : 'MISSING',
+      null
+    );
+
+    // 3.7 YouTube updated_metadata & /watch runs format
+    const liveMetaJson = JSON.stringify({
+      actions: [{
+        updateViewershipAction: {
+          viewCount: {
+            videoViewCountRenderer: {
+              viewCount: { simpleText: '42 watching now' },
+              isLive: true,
+              originalViewCount: '42'
+            }
+          }
+        }
+      }],
+      continuation: { timedContinuationData: { timeoutMs: 5000 } }
+    });
+    const liveMetaRes = typeof monitor.extractYouTubeUpdatedMetadata === 'function'
+      ? monitor.extractYouTubeUpdatedMetadata(liveMetaJson)
+      : { found: false, isLive: false, count: null, timeoutMs: null };
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata live found', liveMetaRes.found, true);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata live isLive', liveMetaRes.isLive, true);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata live count', liveMetaRes.count, 42);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata live timeoutMs', liveMetaRes.timeoutMs, 5000);
+
+    const liveRunsMetaJson = JSON.stringify({
+      actions: [{
+        updateViewershipAction: {
+          viewCount: {
+            videoViewCountRenderer: {
+              viewCount: { runs: [{ text: '1,2 rb' }, { text: ' penonton' }] },
+              isLive: true
+            }
+          }
+        }
+      }]
+    });
+    const liveRunsMetaRes = typeof monitor.extractYouTubeUpdatedMetadata === 'function'
+      ? monitor.extractYouTubeUpdatedMetadata(liveRunsMetaJson)
+      : { found: false, isLive: false, count: null, timeoutMs: null };
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata runs found', liveRunsMetaRes.found, true);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata runs isLive', liveRunsMetaRes.isLive, true);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata runs count (1,2 rb)', liveRunsMetaRes.count, 1200);
+
+    const endedMetaJson = JSON.stringify({
+      actions: [{
+        updateViewershipAction: {
+          viewCount: {
+            videoViewCountRenderer: {
+              viewCount: { simpleText: '120 views' },
+              originalViewCount: '120'
+            }
+          }
+        }
+      }],
+      continuation: { timedContinuationData: { timeoutMs: 60000 } }
+    });
+    const endedMetaRes = typeof monitor.extractYouTubeUpdatedMetadata === 'function'
+      ? monitor.extractYouTubeUpdatedMetadata(endedMetaJson)
+      : { found: false, isLive: false, count: 'MISSING', timeoutMs: null };
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata ended found', endedMetaRes.found, true);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata ended isLive false', endedMetaRes.isLive, false);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata ended count null', endedMetaRes.count, null);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata ended timeoutMs', endedMetaRes.timeoutMs, 60000);
+
+    const watchRunsSingleHtml = '{"videoViewCountRenderer":{"viewCount":{"runs":[{"text":"1 watching now"}]},"isLive":true,"originalViewCount":"1"}}';
+    runner.assertEqual(
+      'ViewCount: extractYouTubeConcurrentViewers parses watch runs single-run format',
+      monitor.extractYouTubeConcurrentViewers(watchRunsSingleHtml),
+      1
+    );
+
+    const watchRunsSplitHtml = '{"videoViewCountRenderer":{"viewCount":{"runs":[{"text":"2,5 rb"},{"text":" penonton"}]}}}';
+    runner.assertEqual(
+      'ViewCount: extractYouTubeConcurrentViewers parses watch runs split-run Indonesian format',
+      monitor.extractYouTubeConcurrentViewers(watchRunsSplitHtml),
+      2500
+    );
+
+    const endedRendererHtml = '{"videoViewCountRenderer":{"viewCount":{"simpleText":"120 views"},"originalViewCount":"120"}}';
+    runner.assertEqual(
+      'ViewCount: extractYouTubeConcurrentViewers ignores ended videoViewCountRenderer without isLive',
+      monitor.extractYouTubeConcurrentViewers(endedRendererHtml),
+      null
+    );
+
+    const invalidMetaRes = typeof monitor.extractYouTubeUpdatedMetadata === 'function'
+      ? monitor.extractYouTubeUpdatedMetadata('{not-valid-json')
+      : { found: 'MISSING', count: 'MISSING' };
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata invalid JSON found false', invalidMetaRes.found, false);
+    runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata invalid JSON count null', invalidMetaRes.count, null);
 
     bar.remove();
     console.groupEnd();
@@ -640,6 +775,26 @@
     runner.assertEqual('TikTok: Duplicate connected status broadcasts are suppressed once connected', connectedStatusCount, 1);
     connector.disconnect();
 
+    // 6.12 Deterministic fallback msgId (no Math.random) & 2000-item seenMessageIds retention
+    const c1 = new TikTokConnector(() => {}, () => {}, () => {});
+    const c2 = new TikTokConnector(() => {}, () => {}, () => {});
+    let id1 = null;
+    let id2 = null;
+    c1.onMessage = (m) => { id1 = m.id; };
+    c2.onMessage = (m) => { id2 = m.id; };
+    c1.processChatEvent({ uniqueId: 'userA', comment: 'halo bang', createTime: 1700000000000 });
+    c2.processChatEvent({ uniqueId: 'userA', comment: 'halo bang', createTime: 1700000000000 });
+    runner.assert('TikTok: Deterministic msgId generated when msgId missing', !!id1 && id1 === id2);
+
+    const cCap = new TikTokConnector(() => {}, () => {}, () => {});
+    for (let i = 0; i < 1000; i++) {
+      cCap.processChatEvent({ msgId: `tt_cap_${i}`, uniqueId: 'u', comment: `msg ${i}`, createTime: 1700000000000 + i });
+    }
+    runner.assert('TikTok: seenMessageIds retains 1000+ IDs without 500-cap eviction', cCap.seenMessageIds.size === 1000);
+    c1.disconnect();
+    c2.disconnect();
+    cCap.disconnect();
+
     console.groupEnd();
   }
 
@@ -714,6 +869,181 @@
     connector.parseLiveChatJson(ytJsonPayload);
     runner.assertEqual('YouTube: Duplicate message with existing ID is ignored', receivedChat, null);
 
+    // 7.4 Balanced-brace ytInitialData parsing (nested }; inside string must not break parse)
+    let nestedChat = null;
+    const nestedConnector = new YouTubeConnector((chat) => { nestedChat = chat; }, () => {}, () => {});
+    const trickyHtml = `<html><script>window["ytInitialData"] = {"contents":{"liveChatRenderer":{"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"id":"yt-nested-1","authorName":{"simpleText":"Budi"},"message":{"runs":[{"text":"halo }; dunia"}]},"authorPhoto":{"thumbnails":[{"url":"https://yt.com/a.jpg"}]}}}}}],"continuations":[{"reloadContinuationData":{"continuation":"CONT_RELOAD_123"}}]}}};</script></html>`;
+    const parsedOk = nestedConnector.parseLiveChatHtml(trickyHtml, false);
+    runner.assert('YouTube: parseLiveChatHtml handles nested }; inside ytInitialData', parsedOk && nestedChat?.message === 'halo }; dunia');
+
+    // 7.5 Extract continuation including reloadContinuationData
+    const extractedCont = typeof nestedConnector.extractContinuationFromHtml === 'function'
+      ? nestedConnector.extractContinuationFromHtml(trickyHtml)
+      : null;
+    runner.assertEqual('YouTube: extractContinuationFromHtml extracts reloadContinuationData', extractedCont, 'CONT_RELOAD_123');
+
+    const ytReloadJson = {
+      continuationContents: {
+        liveChatContinuation: {
+          continuations: [
+            { reloadContinuationData: { continuation: 'NEXT_RELOAD_456' } }
+          ]
+        }
+      }
+    };
+    const nextCont = typeof nestedConnector.extractNextContinuation === 'function'
+      ? nestedConnector.extractNextContinuation(ytReloadJson)
+      : null;
+    runner.assertEqual('YouTube: extractNextContinuation supports reloadContinuationData', nextCont, 'NEXT_RELOAD_456');
+
+    // 7.6 Subscriber count parsing, channel snapshot delta & gift membership / Super Chat alerts
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount parses 663 subscribers',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('663 subscribers') : null,
+      663
+    );
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount parses 1,234 pelanggan',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('1,234 pelanggan') : null,
+      1234
+    );
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount parses 1,2 rb subscriber',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('1,2 rb subscriber') : null,
+      1200
+    );
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount parses 1.05K subscribers',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('1.05K subscribers') : null,
+      1050
+    );
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount returns null for No subscribers',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('No subscribers') : 'MISSING',
+      null
+    );
+    runner.assertEqual(
+      'YouTube: parseSubscriberCount returns null for empty string',
+      typeof nestedConnector.parseSubscriberCount === 'function' ? nestedConnector.parseSubscriberCount('') : 'MISSING',
+      null
+    );
+
+    const nextPayload = {
+      contents: {
+        twoColumnWatchNextResults: {
+          results: {
+            results: {
+              contents: [{
+                videoSecondaryInfoRenderer: {
+                  owner: {
+                    videoOwnerRenderer: {
+                      navigationEndpoint: { browseEndpoint: { browseId: 'UCtest123' } },
+                      subscriberCountText: { simpleText: '663 subscribers' },
+                      thumbnail: { thumbnails: [{ url: 'https://yt.com/ch.jpg' }] }
+                    }
+                  }
+                }
+              }]
+            }
+          }
+        }
+      }
+    };
+    const subInfo = typeof nestedConnector.extractChannelSubscriberInfo === 'function'
+      ? nestedConnector.extractChannelSubscriberInfo(nextPayload)
+      : null;
+    runner.assertEqual('YouTube: extractChannelSubscriberInfo channelId', subInfo?.channelId, 'UCtest123');
+    runner.assertEqual('YouTube: extractChannelSubscriberInfo count', subInfo?.count, 663);
+    runner.assertEqual('YouTube: extractChannelSubscriberInfo avatar', subInfo?.avatar, 'https://yt.com/ch.jpg');
+
+    let subAlert = null;
+    const subConnector = new YouTubeConnector(() => {}, () => {}, (a) => { subAlert = a; });
+    const snap = (cnt) => ({ channelId: 'UC1', count: cnt, avatar: 'https://yt.com/ch.jpg' });
+
+    if (typeof subConnector.processSubscriberSnapshot === 'function') {
+      subConnector.processSubscriberSnapshot('v1', snap(663));
+      runner.assertEqual('YouTube: First subscriber snapshot sets baseline without alert', subAlert, null);
+
+      subConnector.processSubscriberSnapshot('v1', snap(663));
+      runner.assertEqual('YouTube: Unchanged subscriber snapshot emits no alert', subAlert, null);
+
+      subConnector.processSubscriberSnapshot('v1', snap(664));
+      runner.assert('YouTube: Subscriber +1 emits yt_sub alert', !!subAlert);
+      runner.assertEqual('YouTube: Subscriber +1 platform', subAlert?.platform, 'youtube');
+      runner.assertEqual('YouTube: Subscriber +1 id', subAlert?.id, 'yt_sub_count_UC1_664');
+      runner.assertEqual('YouTube: Subscriber +1 user', subAlert?.user, 'Subscriber Baru (#664)');
+      runner.assertEqual('YouTube: Subscriber +1 count', subAlert?.count, 1);
+
+      subAlert = null;
+      subConnector.processSubscriberSnapshot('v1', snap(663));
+      subConnector.processSubscriberSnapshot('v1', snap(664));
+      runner.assertEqual('YouTube: Cache flicker dip 663->664 does not re-emit alert', subAlert, null);
+
+      subConnector.processSubscriberSnapshot('v1', snap(667));
+      runner.assert('YouTube: Subscriber +3 burst emits summarized alert', !!subAlert);
+      runner.assertEqual('YouTube: Subscriber +3 burst user', subAlert?.user, '3 Subscriber Baru (#667)');
+      runner.assertEqual('YouTube: Subscriber +3 burst count', subAlert?.count, 3);
+    } else {
+      runner.assert('YouTube: processSubscriberSnapshot exists', false);
+    }
+    subConnector.disconnect();
+
+    let extAlerts = [];
+    const extConnector = new YouTubeConnector(() => {}, () => {}, (a) => extAlerts.push(a));
+    const extPayload = {
+      continuationContents: {
+        liveChatContinuation: {
+          actions: [
+            {
+              addChatItemAction: {
+                item: {
+                  liveChatSponsorshipsGiftPurchaseAnnouncementRenderer: {
+                    id: 'gift-sub-1',
+                    header: {
+                      liveChatSponsorshipsHeaderRenderer: {
+                        authorName: { simpleText: 'SultanYT' },
+                        primaryText: { runs: [{ text: 'Gifted 5 channel memberships' }] }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              addChatItemAction: {
+                item: {
+                  liveChatPaidMessageRenderer: {
+                    id: 'sc-1',
+                    authorName: { simpleText: 'DonaturYT' },
+                    purchaseAmountText: { simpleText: 'Rp50.000' },
+                    message: { runs: [{ text: 'Semangat bang' }] }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    };
+    extConnector.parseLiveChatJson(extPayload, true);
+    runner.assertEqual('YouTube: History gift membership & Super Chat skip alerts', extAlerts.length, 0);
+
+    extConnector.parseLiveChatJson(extPayload, false);
+    const giftSubAlert = extAlerts.find(a => a.type === 'yt_sub');
+    const scAlert = extAlerts.find(a => a.type === 'yt_superchat');
+    runner.assert('YouTube: Gift membership announcement triggers yt_sub alert', !!giftSubAlert);
+    runner.assertEqual('YouTube: Gift membership user matches', giftSubAlert?.user, 'SultanYT');
+    runner.assert('YouTube: Super Chat triggers yt_superchat alert', !!scAlert);
+    runner.assertEqual('YouTube: Super Chat user matches', scAlert?.user, 'DonaturYT');
+    runner.assertEqual('YouTube: Super Chat gift amount matches', scAlert?.gift, 'Rp50.000');
+    runner.assertEqual('YouTube: Super Chat comment matches', scAlert?.comment, 'Semangat bang');
+
+    const prevExtCount = extAlerts.length;
+    extConnector.parseLiveChatJson(extPayload, false);
+    runner.assertEqual('YouTube: Duplicate gift-sub-1 / sc-1 alerts are suppressed', extAlerts.length, prevExtCount);
+    extConnector.disconnect();
+
+    nestedConnector.disconnect();
     connector.disconnect();
     console.groupEnd();
   }
@@ -1135,6 +1465,50 @@
       data: { id: '7707965313736968980', platform: 'tiktok', username: 'lazuri1125', message: 'ngak ada tts' }
     });
     runner.assertEqual('Chalert: LIVE_CHAT from /api/events in OBS overlay triggers TTS speakMessage', overlayPollSpoke, 1);
+
+    // 11.10 YouTube yt_sub & yt_superchat badge labels and Super Chat handling
+    widget.currentAlert = null;
+    widget.alertQueue = [];
+    widget.seenAlertFingerprints.clear();
+    widget.processedAlertIds.clear();
+    widget.handleIncomingAlert({
+      id: 'yt_sub_badge_test_1',
+      type: 'yt_sub',
+      platform: 'youtube',
+      user: 'Subscriber Baru (#664)',
+      avatar: 'logo_platform/youtube.png'
+    });
+    runner.assert('Chalert: yt_sub puts island in state-major-alert', widget.dom.island.classList.contains('state-major-alert'));
+    runner.assertEqual('Chalert: yt_sub renders SUBS badge (not GIFT)', widget.dom.tag.textContent, 'SUBS');
+
+    widget.currentAlert = null;
+    widget.alertQueue = [];
+    widget.handleIncomingAlert({
+      id: 'yt_sc_badge_test_1',
+      type: 'yt_superchat',
+      platform: 'youtube',
+      user: 'DonaturYT',
+      gift: 'Rp50.000',
+      count: 1,
+      comment: 'Semangat bang',
+      avatar: 'logo_platform/youtube.png'
+    });
+    runner.assert('Chalert: yt_superchat puts island in state-major-alert', widget.dom.island.classList.contains('state-major-alert'));
+    runner.assertEqual('Chalert: yt_superchat renders SUPER CHAT badge', widget.dom.tag.textContent, 'SUPER CHAT');
+    runner.assertEqual('Chalert: yt_superchat displays amount in highlight', widget.dom.highlight.textContent, 'Rp50.000');
+
+    widget.currentAlert = null;
+    widget.alertQueue = [];
+    widget.handleIncomingAlert({
+      id: 'yt_sc_badge_test_2',
+      type: 'yt_superchat',
+      platform: 'youtube',
+      user: 'DonaturYT2',
+      gift: 'Rp20.000',
+      count: 1,
+      avatar: 'logo_platform/youtube.png'
+    });
+    runner.assert('Chalert: yt_superchat without comment does not use SUDAH SUBS title fallback', !/SUDAH\s+SUBS/i.test(widget.dom.text.textContent));
 
     // Teardown
     if (widget.chatHideTimer) clearTimeout(widget.chatHideTimer);
