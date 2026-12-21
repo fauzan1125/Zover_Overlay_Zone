@@ -15,6 +15,9 @@ namespace ZoVerDesktop
         private static Mutex appMutex;
         private static Process serverProcess;
         private static NotifyIcon trayIcon;
+        private static CentralDockForm centralDock;
+        private static ToolStripMenuItem dockToggleItem;
+        private static ToolStripMenuItem dockClickThroughItem;
         private static string appDirectory;
         private static bool isExiting = false;
         private static IntPtr trackedWindowHwnd = IntPtr.Zero;
@@ -81,6 +84,7 @@ namespace ZoVerDesktop
 
             StartServerIfNeeded();
             InitTrayIcon();
+            InitCentralDock();
             OpenDashboardApp();
             StartWindowWatchdog();
 
@@ -343,7 +347,7 @@ namespace ZoVerDesktop
 
             var menu = new ContextMenuStrip();
 
-            var headerItem = new ToolStripMenuItem("🎙️ ZoVer Overlay v3.0");
+            var headerItem = new ToolStripMenuItem("🎙️ ZoVer Overlay v3.0.1");
             headerItem.Enabled = false;
             menu.Items.Add(headerItem);
 
@@ -356,6 +360,29 @@ namespace ZoVerDesktop
                 StartWindowWatchdog();
             };
             menu.Items.Add(openDashItem);
+
+            var dockMenu = new ToolStripMenuItem("Central Dock");
+            dockToggleItem = new ToolStripMenuItem("Tampilkan Dock");
+            dockToggleItem.Click += (s, e) => {
+                if (centralDock != null) centralDock.ToggleDockManual();
+            };
+            dockMenu.DropDownItems.Add(dockToggleItem);
+
+            dockClickThroughItem = new ToolStripMenuItem("Click-through");
+            dockClickThroughItem.CheckOnClick = false;
+            dockClickThroughItem.Click += (s, e) => {
+                if (centralDock != null) centralDock.ToggleClickThrough();
+            };
+            dockMenu.DropDownItems.Add(dockClickThroughItem);
+
+            var dockSettingsItem = new ToolStripMenuItem("Buka Pengaturan Dock");
+            dockSettingsItem.Click += (s, e) => {
+                if (centralDock != null) centralDock.OpenSettingsPanel();
+            };
+            dockMenu.DropDownItems.Add(dockSettingsItem);
+
+            dockMenu.DropDownOpening += (s, e) => SyncDockTrayMenuItems();
+            menu.Items.Add(dockMenu);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -375,6 +402,12 @@ namespace ZoVerDesktop
                 KillServerProcess();
                 Thread.Sleep(500);
                 StartServerIfNeeded();
+                if (centralDock != null)
+                {
+                    try { centralDock.ShutdownDock(); } catch {}
+                    centralDock = null;
+                }
+
                 if (trayIcon != null)
                 {
                     trayIcon.ShowBalloonTip(2000, "ZoVer", "Server berhasil di-restart!", ToolTipIcon.Info);
@@ -391,11 +424,51 @@ namespace ZoVerDesktop
             trayIcon.Visible = true;
         }
 
+        private static void InitCentralDock()
+        {
+            try
+            {
+                centralDock = new CentralDockForm(appDirectory);
+                centralDock.HotkeyConflictNotified += (msg) =>
+                {
+                    if (trayIcon != null)
+                    {
+                        trayIcon.ShowBalloonTip(4000, "ZoVer Central Dock", msg, ToolTipIcon.Warning);
+                    }
+                };
+                centralDock.StateChanged += () => SyncDockTrayMenuItems();
+                centralDock.InitializeHidden();
+                SyncDockTrayMenuItems();
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SyncDockTrayMenuItems()
+        {
+            if (centralDock == null) return;
+            if (dockToggleItem != null)
+            {
+                dockToggleItem.Text = centralDock.IsDockVisible ? "Sembunyikan Dock" : "Tampilkan Dock";
+            }
+            if (dockClickThroughItem != null)
+            {
+                dockClickThroughItem.Checked = centralDock.IsClickThroughEnabled;
+            }
+        }
+
         private static void CopyToClipboardWithToast(string text, string toastMessage)
         {
             try
             {
                 Clipboard.SetText(text);
+                if (centralDock != null)
+                {
+                    try { centralDock.ShutdownDock(); } catch {}
+                    centralDock = null;
+                }
+
                 if (trayIcon != null)
                 {
                     trayIcon.ShowBalloonTip(2000, "OBS Link Copied", toastMessage, ToolTipIcon.Info);
@@ -505,6 +578,12 @@ namespace ZoVerDesktop
                 if (trackedWindowHwnd != IntPtr.Zero && IsWindow(trackedWindowHwnd))
                 {
                     try { PostMessage(trackedWindowHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); } catch {}
+                }
+
+                if (centralDock != null)
+                {
+                    try { centralDock.ShutdownDock(); } catch {}
+                    centralDock = null;
                 }
 
                 if (trayIcon != null)

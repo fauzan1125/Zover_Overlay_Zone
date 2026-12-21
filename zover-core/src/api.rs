@@ -194,6 +194,8 @@ pub async fn post_events(
     let stamped = payload.clone();
     let stamped_str = stamped.to_string();
 
+    record_event_marker(&state, &stamped);
+
     {
         let mut queue = state.event_queue.lock().unwrap();
         queue.push(stamped);
@@ -209,6 +211,65 @@ pub async fn post_events(
 
     let _ = state.tx.send(stamped_str);
     Ok(Json(json!({"status": "ok"})))
+}
+
+fn record_event_marker(state: &Arc<AppState>, evt: &Value) {
+    let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let now_ms = evt
+        .get("timestamp")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(current_time_millis);
+
+    let (marker_type, platform, dedup_key) = match evt_type {
+        "ALERT_TRIGGER" => {
+            let Some(data) = evt.get("data") else { return; };
+            let a_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let plat = data
+                .get("platform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tiktok")
+                .to_lowercase();
+            let user = data
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            match a_type {
+                "tiktok_gift" | "yt_superchat" => {
+                    let gift = data
+                        .get("gift")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    ("gift", plat.clone(), format!("gift:{}:{}:{}", plat, user, gift))
+                }
+                "tiktok_follow" | "yt_sub" | "kick_sub" => {
+                    ("follow", plat.clone(), format!("follow:{}:{}", plat, user))
+                }
+                _ => return,
+            }
+        }
+        "SHARE_EVENT" => {
+            let data = evt.get("data");
+            let plat = evt
+                .get("platform")
+                .or_else(|| data.and_then(|d| d.get("platform")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tiktok")
+                .to_lowercase();
+            let user = data
+                .and_then(|d| d.get("uniqueId").or_else(|| d.get("user")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            ("share", plat.clone(), format!("share:{}:{}:{}", plat, user, now_ms / 3000))
+        }
+        _ => return,
+    };
+
+    if let Ok(mut recorder) = state.session_recorder.lock() {
+        recorder.record_marker(marker_type, &platform, now_ms, Some(&dedup_key));
+    }
 }
 
 #[derive(Deserialize)]

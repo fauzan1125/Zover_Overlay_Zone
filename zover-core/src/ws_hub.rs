@@ -10,8 +10,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+use crate::dock_control::StoredDockState;
+use crate::session_recorder::SessionRecorder;
+use crate::stats::StatsState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamEvent {
@@ -32,6 +37,9 @@ pub struct AppState {
     pub event_queue: Arc<Mutex<Vec<Value>>>,
     pub audio_claims: Arc<Mutex<std::collections::HashMap<String, u64>>>,
     pub worker_auth_token: String,
+    pub stats: Arc<Mutex<Option<StatsState>>>,
+    pub session_recorder: Arc<Mutex<SessionRecorder>>,
+    pub dock_state: Arc<Mutex<Option<StoredDockState>>>,
 }
 
 pub async fn ws_handler(
@@ -110,6 +118,7 @@ async fn handle_tiktok_worker_socket(socket: WebSocket, state: Arc<AppState>) {
                 match msg_res {
                     Ok(Message::Text(text)) => {
                         if let Ok(mut json_val) = serde_json::from_str::<Value>(&text) {
+                            record_worker_marker(&state, &json_val);
                             if json_val.get("id").is_none() {
                                 if let Some(obj) = json_val.as_object_mut() {
                                     obj.insert("id".to_string(), Value::String(Uuid::new_v4().to_string()));
@@ -129,6 +138,55 @@ async fn handle_tiktok_worker_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
     println!("[TikTok Worker Hub] Node.js TikTok worker terputus.");
+}
+
+fn record_worker_marker(state: &Arc<AppState>, payload: &Value) {
+    let ev_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let data = payload.get("data");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::from_secs(0))
+        .as_millis() as u64;
+
+    let (marker_type, dedup_key) = match ev_type {
+        "gift" => {
+            if data.and_then(|d| d.get("repeatEnd")).and_then(|v| v.as_bool()) == Some(false) {
+                return;
+            }
+            let user = data
+                .and_then(|d| d.get("uniqueId").or_else(|| d.get("nickname")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let gift = data
+                .and_then(|d| d.get("giftName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            ("gift", format!("gift:tiktok:{}:{}", user, gift))
+        }
+        "follow" => {
+            let user = data
+                .and_then(|d| d.get("uniqueId").or_else(|| d.get("nickname")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            ("follow", format!("follow:tiktok:{}", user))
+        }
+        "share" => {
+            let user = data
+                .and_then(|d| d.get("uniqueId").or_else(|| d.get("nickname")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            ("share", format!("share:tiktok:{}:{}", user, now_ms / 3000))
+        }
+        _ => return,
+    };
+
+    if let Ok(mut recorder) = state.session_recorder.lock() {
+        recorder.record_marker(marker_type, "tiktok", now_ms, Some(&dedup_key));
+    }
 }
 
 #[derive(Deserialize)]

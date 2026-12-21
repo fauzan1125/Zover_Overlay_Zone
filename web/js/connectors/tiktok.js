@@ -1,5 +1,5 @@
 class TikTokConnector {
-  constructor(onMessageCallback, onStatusCallback, onAlertCallback, onViewCountCallback) {
+  constructor(onMessageCallback, onStatusCallback, onAlertCallback, onViewCountCallback, onShareCallback) {
     this.onMessage = onMessageCallback;
     this.onStatus = onStatusCallback;
     this.onAlert = onAlertCallback;
@@ -8,6 +8,7 @@ class TikTokConnector {
         window.app.viewcount.setTikTokCount(count);
       }
     });
+    this.onShare = onShareCallback || null;
 
     this.username = '';
     this.apiToken = '';
@@ -24,6 +25,21 @@ class TikTokConnector {
     this.recentGifts = new Map();
     this.recentFollowers = new Map();
     this.seenFollowers = new Set();
+    this.shareSessionCount = 0;
+    this.liveStartedAt = null;
+  }
+
+  get followSessionCount() {
+    return this.seenFollowers.size;
+  }
+
+  resetSessionCounters() {
+    this.accumulatedLikes = 0;
+    this.lastLikeMilestone = 0;
+    this.lastLikeAlertTime = 0;
+    this.seenFollowers.clear();
+    this.shareSessionCount = 0;
+    this.liveStartedAt = null;
   }
 
   setMilestoneStep(step) {
@@ -33,10 +49,18 @@ class TikTokConnector {
     }
   }
 
-  async connect(username, customToken = '') {
-    this.disconnect(true);
+  async connect(username, customToken = '', options = {}) {
+    const nextUser = (username || '').trim().replace(/^@/, '').toLowerCase();
+    const isReconnect = Boolean(options && options.isReconnect);
+    const usernameChanged = Boolean(nextUser && this.username && nextUser !== this.username);
+    const isExplicitNewSession = !isReconnect || usernameChanged;
 
-    this.username = (username || '').trim().replace(/^@/, '').toLowerCase();
+    this.disconnect(true);
+    if (isExplicitNewSession) {
+      this.resetSessionCounters();
+    }
+
+    this.username = nextUser;
     if (customToken && customToken.trim()) {
       this.apiToken = customToken.trim();
     } else {
@@ -111,6 +135,9 @@ class TikTokConnector {
                 clearTimeout(timeout);
                 this.isConnected = true;
                 this.isDirectNative = true;
+                if (!this.liveStartedAt) {
+                  this.liveStartedAt = Math.floor(Date.now() / 1000);
+                }
                 this.updateStatus('connected', `Terhubung (@${this.username})`);
                 this.setupNativeListeners(ws);
                 resolve(true);
@@ -177,16 +204,31 @@ class TikTokConnector {
     switch (payload.type) {
       case 'status':
         if (payload.status === 'connected') {
+          if (!this.liveStartedAt) {
+            this.liveStartedAt = Math.floor(Date.now() / 1000);
+          }
           if (!this.isConnected) {
             this.isConnected = true;
             this.updateStatus('connected', `Terhubung (@${this.username})`);
           }
         } else if (payload.status === 'disconnected') {
           this.isConnected = false;
+          if (payload.reason === 'streamEnd') {
+            this.resetSessionCounters();
+          }
           this.updateStatus('disconnected', 'TikTok Live stream berakhir atau terputus');
           if (typeof this.onViewCount === 'function') {
             this.onViewCount(0);
           }
+        }
+        break;
+
+      case 'streamEnd':
+        this.isConnected = false;
+        this.resetSessionCounters();
+        this.updateStatus('disconnected', 'TikTok Live stream berakhir');
+        if (typeof this.onViewCount === 'function') {
+          this.onViewCount(0);
         }
         break;
 
@@ -208,6 +250,10 @@ class TikTokConnector {
 
       case 'follow':
         this.processFollowEvent(payload.data);
+        break;
+
+      case 'share':
+        this.processShareEvent(payload.data);
         break;
 
       case 'viewers':
@@ -358,6 +404,24 @@ class TikTokConnector {
     }
   }
 
+  processShareEvent(data) {
+    if (!data) return;
+    this.shareSessionCount += 1;
+
+    const uniqueId = String(data.uniqueId || data.username || data.user?.uniqueId || '').trim();
+    const user = data.nickname || data.displayName || data.user?.nickname || uniqueId || 'Penonton TikTok';
+    const timestamp = Number(data.timestamp || data.createTime) || Date.now();
+
+    if (typeof this.onShare === 'function') {
+      this.onShare({
+        platform: 'tiktok',
+        user,
+        uniqueId,
+        timestamp
+      });
+    }
+  }
+
   processViewerCountEvent(data) {
     if (!data || data.viewerCount === undefined) return;
     const count = parseInt(data.viewerCount, 10);
@@ -392,6 +456,9 @@ class TikTokConnector {
             this.websocket = ws;
             this.isConnected = true;
             this.isDirectNative = false;
+            if (!this.liveStartedAt) {
+              this.liveStartedAt = Math.floor(Date.now() / 1000);
+            }
             this.updateStatus('connected', 'Terhubung ke IndoFinity WebSocket');
             ws.onmessage = e => this.parseIndoFinityPayload(e.data);
             ws.onclose = () => {
@@ -470,6 +537,8 @@ class TikTokConnector {
       });
     } else if (name.includes('follow')) {
       this.processFollowEvent(data);
+    } else if (name.includes('share')) {
+      this.processShareEvent(data);
     } else if (name.includes('roomuser') || name.includes('viewers') || name.includes('viewcount')) {
       const v = data.viewerCount ?? data.count ?? data.userCount;
       if (v !== undefined) {
@@ -483,7 +552,7 @@ class TikTokConnector {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.username) {
-        this.connect(this.username, this.apiToken);
+        this.connect(this.username, this.apiToken, { isReconnect: true });
       }
     }, 4000);
   }
@@ -507,7 +576,6 @@ class TikTokConnector {
     if (typeof this.onViewCount === 'function') {
       this.onViewCount(0);
     }
-    this.seenFollowers.clear();
     if (!silent) {
       this.updateStatus('disconnected', 'Terputus');
     }

@@ -17,6 +17,9 @@ mod ws_hub;
 mod sidecar_manager;
 mod api;
 mod updater;
+mod stats;
+mod session_recorder;
+mod dock_control;
 
 use ws_hub::{ws_handler, tiktok_worker_ws_handler, tiktok_client_ws_handler, AppState};
 use sidecar_manager::SidecarManager;
@@ -41,6 +44,27 @@ async fn main() {
         event_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
         audio_claims: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         worker_auth_token: worker_auth_token.clone(),
+        stats: Arc::new(std::sync::Mutex::new(None)),
+        session_recorder: Arc::new(std::sync::Mutex::new(
+            session_recorder::SessionRecorder::new(std::path::PathBuf::from("data").join("sessions")),
+        )),
+        dock_state: Arc::new(std::sync::Mutex::new(None)),
+    });
+
+    // Sweeper periodik untuk menutup sesi riwayat bila kedua platform terputus >120 detik
+    let sweeper_state = app_state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or(std::time::Duration::from_secs(0))
+                .as_millis() as u64;
+            if let Ok(mut recorder) = sweeper_state.session_recorder.lock() {
+                recorder.check_timeout(now_ms);
+            }
+        }
     });
 
     // Luncurkan Ingestion Sidecar untuk TikTok jika worker tersedia
@@ -69,6 +93,12 @@ async fn main() {
         .route("/api/worker/tiktok", get(tiktok_worker_ws_handler))
         .route("/api/config", get(api::get_config).post(api::post_config))
         .route("/api/events", get(api::get_events).post(api::post_events))
+        .route("/api/stats", get(stats::get_stats).post(stats::post_stats))
+        .route("/api/sessions", get(session_recorder::get_sessions))
+        .route("/api/sessions/close", axum::routing::post(session_recorder::close_session_handler))
+        .route("/api/sessions/:id", get(session_recorder::get_session_by_id))
+        .route("/api/dock/control", axum::routing::post(dock_control::post_dock_control))
+        .route("/api/dock/state", get(dock_control::get_dock_state).post(dock_control::post_dock_state))
         .route("/api/claim", get(api::claim_audio).post(api::claim_audio))
         .route("/proxy", get(api::proxy_handler).post(api::proxy_handler))
         .route("/api/upload", axum::routing::post(api::upload_handler))
@@ -166,7 +196,7 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
     let has_unsafe_segment = decoded.split('/').any(|seg| seg.ends_with('.') || seg.ends_with(' ') || seg.contains('~'));
 
     // Amankan dari path traversal, Windows 8.3 SFN, dan akses file sensitif sebelum membaca disk
-    if has_unsafe_segment || lower.contains("..") || lower.contains(':') || lower.contains('\\') || lower.starts_with('.') || lower.starts_with("node_modules") || lower.contains("config.json") || lower == "server.ps1" || lower == "server.js" {
+    if has_unsafe_segment || lower.contains("..") || lower.contains(':') || lower.contains('\\') || lower.starts_with('.') || lower.starts_with("node_modules") || lower.starts_with("data/") || lower == "data" || lower.contains("config.json") || lower == "server.ps1" || lower == "server.js" {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

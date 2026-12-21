@@ -482,6 +482,43 @@
     runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata invalid JSON found false', invalidMetaRes.found, false);
     runner.assertEqual('ViewCount: extractYouTubeUpdatedMetadata invalid JSON count null', invalidMetaRes.count, null);
 
+    // 3.8 YouTube concurrent viewer provenance (Central Dock Fase 1)
+    runner.assert('ViewCount: Has ytConcurrentProven boolean flag', typeof monitor.ytConcurrentProven === 'boolean');
+    runner.assert('ViewCount: Has getYouTubeStats method', typeof monitor.getYouTubeStats === 'function');
+    runner.assert('ViewCount: Has extractYouTubeViewersWithProvenance method', typeof monitor.extractYouTubeViewersWithProvenance === 'function');
+
+    if (typeof monitor.extractYouTubeViewersWithProvenance === 'function') {
+      const provenWatching = monitor.extractYouTubeViewersWithProvenance('{"viewCount":{"simpleText":"87 watching now"}}');
+      runner.assertEqual('ViewCount Provenance: watching pattern sets concurrentProven true', provenWatching.concurrentProven, true);
+      runner.assertEqual('ViewCount Provenance: watching pattern extracts viewers count', provenWatching.viewers, 87);
+
+      const provenPenonton = monitor.extractYouTubeViewersWithProvenance('{"viewCount":{"simpleText":"1,4 rb penonton"}}');
+      runner.assertEqual('ViewCount Provenance: penonton pattern sets concurrentProven true', provenPenonton.concurrentProven, true);
+      runner.assertEqual('ViewCount Provenance: penonton pattern extracts viewers count', provenPenonton.viewers, 1400);
+
+      const plainTotalViews = monitor.extractYouTubeViewersWithProvenance('{"viewCount":"1250","simpleText":"1,250 views"}');
+      runner.assertEqual('ViewCount Provenance: plain viewCount fallback sets concurrentProven false', plainTotalViews.concurrentProven, false);
+      runner.assertEqual('ViewCount Provenance: plain viewCount fallback yields viewers null', plainTotalViews.viewers, null);
+
+      const liveRendererOnlyWithoutWatching = monitor.extractYouTubeViewersWithProvenance('{"videoViewCountRenderer":{"viewCount":{"simpleText":"1250 views"},"originalViewCount":"1250"}}');
+      runner.assertEqual('ViewCount Provenance: renderer without watching/penonton/isLive yields concurrentProven false', liveRendererOnlyWithoutWatching.concurrentProven, false);
+      runner.assertEqual('ViewCount Provenance: renderer without watching/penonton/isLive yields viewers null', liveRendererOnlyWithoutWatching.viewers, null);
+    }
+
+    if (typeof monitor.getYouTubeStats === 'function') {
+      monitor.counts.youtube = 1250;
+      monitor.ytConcurrentProven = false;
+      monitor.ytViewersUpdatedAt = 1766050000;
+      const unprovenStats = monitor.getYouTubeStats();
+      runner.assertEqual('ViewCount Provenance: getYouTubeStats returns viewers null when unproven', unprovenStats.viewers, null);
+      runner.assertEqual('ViewCount Provenance: getYouTubeStats preserves source viewers_updated_at', unprovenStats.viewers_updated_at, 1766050000);
+
+      monitor.counts.youtube = 42;
+      monitor.ytConcurrentProven = true;
+      const provenStats = monitor.getYouTubeStats();
+      runner.assertEqual('ViewCount Provenance: getYouTubeStats returns numeric viewers when proven', provenStats.viewers, 42);
+    }
+
     bar.remove();
     console.groupEnd();
   }
@@ -613,6 +650,16 @@
     runner.assertEqual('TikFinity: Alert user is User A', receivedAlert?.user, 'User A');
     runner.assertEqual('TikFinity: Alert count is milestone 100', receivedAlert?.count, 100);
     runner.assertEqual('TikFinity: Alert type is tiktok_like', receivedAlert?.type, 'tiktok_like');
+
+    // 5.5 Share Event Tracking (Central Dock Fase 1)
+    let receivedTikFinityShare = null;
+    connector.onShare = (s) => { receivedTikFinityShare = s; };
+    connector.handleMessage(JSON.stringify({
+      event: 'share',
+      data: { uniqueId: 'sharer_tf', nickname: 'Sharer TF', timestamp: 1766050300000 }
+    }));
+    runner.assertEqual('TikFinity: Share event increments shareSessionCount', connector.shareSessionCount, 1);
+    runner.assertEqual('TikFinity: Share event invokes onShare callback with uniqueId', receivedTikFinityShare?.uniqueId, 'sharer_tf');
 
     connector.disconnect();
     console.groupEnd();
@@ -794,6 +841,94 @@
     c1.disconnect();
     c2.disconnect();
     cCap.disconnect();
+
+    // 6.13 Share Counter (Native + IndoFinity), Follow Session Count, and Explicit vs Transient Reconnect Session Reset
+    let sharedEvents = [];
+    let resetAlerts = [];
+    const cs = new TikTokConnector(
+      () => {},
+      () => {},
+      (alt) => { resetAlerts.push(alt); },
+      () => {},
+      (sh) => { sharedEvents.push(sh); }
+    );
+    cs.username = 'lazuri1125';
+    cs.liveStartedAt = 1766045000;
+
+    // Native share event
+    cs.handleNativePayload({
+      type: 'share',
+      data: { uniqueId: 'sharer_native', nickname: 'Sharer Native', timestamp: 1766050100000 }
+    });
+    runner.assertEqual('TikTok: Native share event increments shareSessionCount to 1', cs.shareSessionCount, 1);
+    runner.assertEqual('TikTok: Native share event calls onShare callback', sharedEvents.length, 1);
+
+    // IndoFinity share event
+    cs.parseIndoFinityPayload(JSON.stringify({
+      event: 'share',
+      data: { uniqueId: 'sharer_indo', nickname: 'Sharer Indo' }
+    }));
+    runner.assertEqual('TikTok: IndoFinity share event increments shareSessionCount to 2', cs.shareSessionCount, 2);
+
+    // Follow session count reflects deduped seenFollowers.size
+    cs.processFollowEvent({ uniqueId: 'fol_unique_a', nickname: 'Follower A' });
+    cs.processFollowEvent({ uniqueId: 'fol_unique_a', nickname: 'Follower A' });
+    cs.processFollowEvent({ uniqueId: 'fol_unique_b', nickname: 'Follower B' });
+    runner.assertEqual('TikTok: followSessionCount matches deduped seenFollowers.size (2)', cs.followSessionCount, 2);
+
+    // Accumulate likes & milestone
+    cs.setMilestoneStep(100);
+    cs.processLikeEvent({ uniqueId: 'tapper_s', nickname: 'Tapper S', likeCount: 150 });
+    runner.assertEqual('TikTok: accumulatedLikes is 150 before transient reconnect', cs.accumulatedLikes, 150);
+    runner.assertEqual('TikTok: lastLikeMilestone is 100 before transient reconnect', cs.lastLikeMilestone, 100);
+
+    // Transient disconnect(true) & reconnect (same username, isReconnect: true) MUST preserve session counters
+    cs.disconnect(true);
+    runner.assertEqual('TikTok: disconnect(true) preserves accumulatedLikes', cs.accumulatedLikes, 150);
+    runner.assertEqual('TikTok: disconnect(true) preserves lastLikeMilestone', cs.lastLikeMilestone, 100);
+    runner.assertEqual('TikTok: disconnect(true) preserves followSessionCount', cs.followSessionCount, 2);
+    runner.assertEqual('TikTok: disconnect(true) preserves shareSessionCount', cs.shareSessionCount, 2);
+    runner.assertEqual('TikTok: disconnect(true) preserves liveStartedAt', cs.liveStartedAt, 1766045000);
+
+    // Follow alert for already-seen follower after transient disconnect MUST NOT re-fire
+    const alertsBeforeDupFollow = resetAlerts.length;
+    cs.processFollowEvent({ uniqueId: 'fol_unique_a', nickname: 'Follower A' });
+    runner.assertEqual('TikTok: Already-seen follower does not duplicate alert after transient disconnect', resetAlerts.length, alertsBeforeDupFollow);
+
+    // Explicit streamEnd resets session counters
+    cs.handleNativePayload({ type: 'status', status: 'disconnected', reason: 'streamEnd' });
+    runner.assertEqual('TikTok: streamEnd resets accumulatedLikes to 0', cs.accumulatedLikes, 0);
+    runner.assertEqual('TikTok: streamEnd resets lastLikeMilestone to 0', cs.lastLikeMilestone, 0);
+    runner.assertEqual('TikTok: streamEnd resets followSessionCount to 0', cs.followSessionCount, 0);
+    runner.assertEqual('TikTok: streamEnd resets shareSessionCount to 0', cs.shareSessionCount, 0);
+    runner.assertEqual('TikTok: streamEnd resets liveStartedAt to null', cs.liveStartedAt, null);
+
+    // Re-populate then trigger explicit manual connect (without isReconnect) -> resets session counters
+    cs.connectNativeWebSocket = async () => true;
+    cs.connectIndoFinityFallback = async () => false;
+    cs.accumulatedLikes = 250;
+    cs.lastLikeMilestone = 200;
+    cs.shareSessionCount = 5;
+    cs.processFollowEvent({ uniqueId: 'fol_c', nickname: 'Follower C' });
+    cs.liveStartedAt = 1766046000;
+    cs.connect('lazuri1125', '', { isReconnect: true });
+    runner.assertEqual('TikTok: connect with isReconnect=true preserves accumulatedLikes', cs.accumulatedLikes, 250);
+    runner.assertEqual('TikTok: connect with isReconnect=true preserves shareSessionCount', cs.shareSessionCount, 5);
+    runner.assertEqual('TikTok: connect with isReconnect=true preserves followSessionCount', cs.followSessionCount, 1);
+
+    // Username change even with isReconnect=true resets session counters
+    cs.connect('other_streamer', '', { isReconnect: true });
+    runner.assertEqual('TikTok: username change resets accumulatedLikes to 0', cs.accumulatedLikes, 0);
+    runner.assertEqual('TikTok: username change resets shareSessionCount to 0', cs.shareSessionCount, 0);
+    runner.assertEqual('TikTok: username change resets followSessionCount to 0', cs.followSessionCount, 0);
+
+    // Explicit manual connect (no isReconnect option) resets session counters
+    cs.accumulatedLikes = 90;
+    cs.shareSessionCount = 3;
+    cs.connect('other_streamer', '');
+    runner.assertEqual('TikTok: manual connect resets accumulatedLikes to 0', cs.accumulatedLikes, 0);
+    runner.assertEqual('TikTok: manual connect resets shareSessionCount to 0', cs.shareSessionCount, 0);
+    cs.disconnect(true);
 
     console.groupEnd();
   }
@@ -1213,6 +1348,131 @@
     runner.assert('App: shouldShowUpdateBanner hides banner when version is skipped', shouldShowUpdateBanner({ update_available: true, latest_version: '3.1.0', offline: false }, '3.1.0') === false);
     runner.assert('App: shouldShowUpdateBanner shows banner again when newer version beats skipped', shouldShowUpdateBanner({ update_available: true, latest_version: '3.2.0', offline: false }, '3.1.0') === true);
     runner.assert('App: shouldShowUpdateBanner hides banner when offline or up to date', shouldShowUpdateBanner({ update_available: false, latest_version: '3.0.0', offline: true }, '') === false);
+
+    // 9.8 Central Dock Fase 1: Connection state saved BEFORE overlay return
+    chalertApp.handleStatusUpdate({ platform: 'youtube', state: 'connected', message: 'Terhubung' });
+    runner.assertEqual('App Stats: Overlay mode still stores youtube connection state before early return', chalertApp.connectionStates?.youtube, 'connected');
+    chalertApp.handleStatusUpdate({ platform: 'youtube', state: 'disconnected', message: 'Putus' });
+    runner.assertEqual('App Stats: Overlay mode updates youtube connection state to disconnected', chalertApp.connectionStates?.youtube, 'disconnected');
+
+    // 9.9 Central Dock Fase 1: chat_rate_per_min ring buffer excludes isHistory
+    const statsApp = new Application(false);
+    const nowMs = Date.now();
+    statsApp.handleIncomingChat({ id: 'rate_yt_1', platform: 'youtube', username: 'U1', message: 'Halo 1' }, false);
+    statsApp.handleIncomingChat({ id: 'rate_yt_hist', platform: 'youtube', username: 'U2', message: 'Backlog', isHistory: true }, false);
+    statsApp.handleIncomingChat({ id: 'rate_tt_1', platform: 'tiktok', username: 'T1', message: 'TikTok 1' }, false);
+    statsApp.handleIncomingChat({ id: 'rate_tt_2', platform: 'tiktok', username: 'T2', message: 'TikTok 2' }, false);
+    runner.assertEqual('App Stats: YT chat_rate_per_min counts non-history only (1)', typeof statsApp.getChatRatePerMin === 'function' ? statsApp.getChatRatePerMin('youtube', nowMs) : -1, 1);
+    runner.assertEqual('App Stats: TT chat_rate_per_min counts non-history only (2)', typeof statsApp.getChatRatePerMin === 'function' ? statsApp.getChatRatePerMin('tiktok', nowMs) : -1, 2);
+    // After 61 seconds, old timestamps drop out of 60s window
+    runner.assertEqual('App Stats: chat_rate_per_min expires events older than 60s', typeof statsApp.getChatRatePerMin === 'function' ? statsApp.getChatRatePerMin('tiktok', nowMs + 61000) : -1, 0);
+
+    // 9.10 Central Dock Fase 1: buildStatsSnapshot schema, no yt_likes, provenance, taptap delta
+    statsApp.handleStatusUpdate({ platform: 'youtube', state: 'connected', message: 'YT Connected' });
+    statsApp.handleStatusUpdate({ platform: 'tiktok', state: 'connected', message: 'TT Connected' });
+    if (statsApp.viewcount) {
+      statsApp.viewcount.counts.youtube = 55;
+      statsApp.viewcount.ytConcurrentProven = false;
+      statsApp.viewcount.ytViewersUpdatedAt = 1766050000;
+      statsApp.viewcount.counts.tiktok = 128;
+    }
+    statsApp.tiktok.accumulatedLikes = 1000;
+    statsApp.tiktok.processFollowEvent({ uniqueId: 'stats_fol_1', nickname: 'Fol 1' });
+    statsApp.tiktok.processShareEvent({ uniqueId: 'stats_sh_1', nickname: 'Sh 1' });
+    statsApp.tiktok.liveStartedAt = 1766045000;
+
+    if (typeof statsApp.buildStatsSnapshot === 'function') {
+      const snapBaseMs = Date.now() + 100;
+      const snap1 = statsApp.buildStatsSnapshot(snapBaseMs);
+      runner.assertEqual('App Stats: yt_likes does not exist at top-level or inside yt', ('yt_likes' in snap1) || ('yt_likes' in snap1.yt), false);
+      runner.assertEqual('App Stats: yt.connected is true', snap1.yt.connected, true);
+      runner.assertEqual('App Stats: yt.viewers is null when ytConcurrentProven is false', snap1.yt.viewers, null);
+      runner.assertEqual('App Stats: yt.viewers_updated_at comes from viewcount source time', snap1.yt.viewers_updated_at, 1766050000);
+      runner.assertEqual('App Stats: tt.connected is true', snap1.tt.connected, true);
+      runner.assertEqual('App Stats: tt.viewers is 128', snap1.tt.viewers, 128);
+      runner.assertEqual('App Stats: tt.taptap_session is 1000', snap1.tt.taptap_session, 1000);
+      runner.assertEqual('App Stats: tt.follow_session is 1', snap1.tt.follow_session, 1);
+      runner.assertEqual('App Stats: tt.share_session is 1', snap1.tt.share_session, 1);
+      runner.assertEqual('App Stats: live_started_at is 1766045000', snap1.live_started_at, 1766045000);
+
+      // Proven concurrent viewers + taptap delta over 60s
+      if (statsApp.viewcount) statsApp.viewcount.ytConcurrentProven = true;
+      statsApp.tiktok.accumulatedLikes = 1210;
+      const snap2 = statsApp.buildStatsSnapshot(snapBaseMs + 60000);
+      runner.assertEqual('App Stats: yt.viewers is 55 when ytConcurrentProven is true', snap2.yt.viewers, 55);
+      runner.assertEqual('App Stats: tt.taptap_delta_per_min is 210 after 60s', snap2.tt.taptap_delta_per_min, 210);
+    } else {
+      runner.assert('App Stats: buildStatsSnapshot method exists', false);
+    }
+
+    // 9.11 Central Dock Fase 1: POST /api/stats only when !isOverlayMode
+    const origFetch = global.fetch;
+    const postedStatsCalls = [];
+    global.fetch = (url, opts) => {
+      if (String(url).includes('/api/stats')) {
+        postedStatsCalls.push({ url, opts });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    };
+    try {
+      if (typeof statsApp.postStatsSnapshot === 'function') {
+        statsApp.postStatsSnapshot();
+      }
+      if (typeof chalertApp.postStatsSnapshot === 'function') {
+        chalertApp.postStatsSnapshot();
+      }
+    } finally {
+      global.fetch = origFetch;
+    }
+    runner.assertEqual('App Stats: Dashboard POSTs /api/stats while overlay mode NEVER POSTs', postedStatsCalls.length, 1);
+
+    if (typeof statsApp.stopStatsReporting === 'function') statsApp.stopStatsReporting();
+
+    // 9.12 Central Dock Fase 2: Sidebar shortcut toggle & active state sync
+    const dockBtn = document.createElement('button');
+    dockBtn.id = 'btn-central-dock-shortcut';
+    document.body.appendChild(dockBtn);
+
+    const dockApp = new Application(false);
+    const dockFetchCalls = [];
+    const origDockFetch = global.fetch;
+    global.fetch = (url, opts) => {
+      dockFetchCalls.push({ url: String(url), opts: opts || {} });
+      if (String(url).includes('/api/dock/state')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ running: true, visible: true, manual_hidden: false, ws_connected: true })
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ status: 'ok' }) });
+    };
+
+    try {
+      runner.assert('App Dock: toggleCentralDock method exists', typeof dockApp.toggleCentralDock === 'function');
+      runner.assert('App Dock: applyDockShortcutState method exists', typeof dockApp.applyDockShortcutState === 'function');
+      if (typeof dockApp.toggleCentralDock === 'function') {
+        dockApp.toggleCentralDock();
+        const ctrlCall = dockFetchCalls.find(c => c.url.includes('/api/dock/control'));
+        runner.assert('App Dock: toggleCentralDock sends POST /api/dock/control', !!ctrlCall && ctrlCall.opts.method === 'POST');
+        runner.assertEqual('App Dock: toggleCentralDock sends action toggle payload', ctrlCall?.opts?.body, JSON.stringify({ action: 'toggle' }));
+      }
+      if (typeof dockApp.applyDockShortcutState === 'function') {
+        dockApp.applyDockShortcutState({ running: true, visible: true });
+        runner.assert('App Dock: active class applied when running and visible', dockBtn.classList.contains('active'));
+        runner.assertEqual('App Dock: aria-pressed true when active', dockBtn.getAttribute('aria-pressed'), 'true');
+        dockApp.applyDockShortcutState({ running: true, visible: false });
+        runner.assert('App Dock: active class removed when hidden', !dockBtn.classList.contains('active'));
+        runner.assertEqual('App Dock: aria-pressed false when hidden', dockBtn.getAttribute('aria-pressed'), 'false');
+        dockApp.applyDockShortcutState({ running: false });
+        runner.assert('App Dock: active class removed when not running', !dockBtn.classList.contains('active'));
+      }
+      if (typeof dockApp.stopDockStatePolling === 'function') {
+        dockApp.stopDockStatePolling();
+      }
+    } finally {
+      global.fetch = origDockFetch;
+      dockBtn.remove();
+    }
 
     logBox.remove();
     console.groupEnd();

@@ -1,6 +1,8 @@
 # Runtime user configuration containing credentials and private stream URLs
 config.json
 config.json.bak
+dock_settings.json
+data/sessions/
 .env
 .env.*
 *.local
@@ -48,7 +50,12 @@ update_zover_prd.txt
 *_prd.txt
 *prd*.txt
 *.prd
+*-prd.md
 migrasi_zover*.txt
+langkah-rilis-*.md
+release-notes-*.md
+Tambahkan subjudul.png
+google*.html
 
 # Rust target directories and debug symbols
 **/target/

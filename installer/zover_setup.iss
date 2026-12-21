@@ -1,8 +1,8 @@
-; Script Inno Setup untuk ZoVer Overlay v3.0
+; Script Inno Setup untuk ZoVer Overlay v3.0.1
 ; Multi-Chat Overlay & Live Stream Alert Hub untuk OBS Studio
 
 #define MyAppName "ZoVer Overlay"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "3.0.1"
 #define MyAppPublisher "ZoVer Community"
 #define MyAppURL "https://github.com/fauzan1125/Zover_Overlay_Zone"
 #define MyAppExeName "ZoVer.exe"
@@ -41,6 +41,9 @@ Source: "..\ZoVer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\zover_engine.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\logo_app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\logo_platform\logo_app.png"; DestDir: "{app}\logo_platform"; Flags: ignoreversion
+Source: "..\logo_platform\tiktok.jpg"; DestDir: "{app}\logo_platform"; Flags: ignoreversion
+Source: "..\logo_platform\youtube.png"; DestDir: "{app}\logo_platform"; Flags: ignoreversion
+Source: "..\logo_platform\kick.png"; DestDir: "{app}\logo_platform"; Flags: ignoreversion
 
 ; Konfigurasi pengguna: jangan pernah timpa atau hapus saat update/uninstall
 Source: "..\config.example.json"; DestDir: "{app}"; DestName: "config.json"; Flags: onlyifdoesntexist uninsneveruninstall

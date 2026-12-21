@@ -5,10 +5,11 @@
  */
 
 class TikFinityConnector {
-  constructor(onAlertCallback, onViewCountCallback, onStatusCallback) {
+  constructor(onAlertCallback, onViewCountCallback, onStatusCallback, onShareCallback) {
     this.onAlert = onAlertCallback;
     this.onViewCount = onViewCountCallback;
     this.onStatus = onStatusCallback;
+    this.onShare = onShareCallback || null;
 
     this.wsUrl = 'ws://localhost:21213/';
     this.websocket = null;
@@ -19,6 +20,7 @@ class TikFinityConnector {
     this.recentFollowers = new Map();
     this.userLikes = new Map();
     this.milestoneStep = 100;
+    this.shareSessionCount = 0;
   }
 
   setMilestoneStep(step) {
@@ -227,6 +229,25 @@ class TikFinityConnector {
             this.userLikes.delete(key);
           }
         }
+      }
+    }
+
+    const isShare = eventName === 'share' ||
+      eventName === 'tiktok_share' ||
+      (eventName.includes('share') && !eventName.includes('unshare'));
+
+    if (isShare) {
+      this.shareSessionCount += 1;
+      const uniqueId = String(data.uniqueId || data.username || data.user?.uniqueId || '').trim();
+      const username = data.nickname || data.displayName || data.user?.nickname || uniqueId || 'Penonton TikTok';
+      const timestamp = Number(data.timestamp || data.createTime) || Date.now();
+      if (typeof this.onShare === 'function') {
+        this.onShare({
+          platform: 'tiktok',
+          user: username,
+          uniqueId,
+          timestamp
+        });
       }
     }
   }

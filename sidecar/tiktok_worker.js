@@ -35,6 +35,8 @@ let activeRoomId = null;
 let isSessionConnected = false;
 let isSessionConnecting = false;
 let tikliveDepsPromise = null;
+let sendToHubOverride = null;
+const seenUnknownEventTypes = new Set();
 
 function loadTikliveDeps() {
   if (!tikliveDepsPromise) {
@@ -84,12 +86,16 @@ function connectToRustHub() {
 }
 
 function sendToHub(payload) {
+  if (typeof sendToHubOverride === 'function') {
+    sendToHubOverride(payload);
+    return;
+  }
   if (hubWs && hubWs.readyState === WebSocket.OPEN) {
     hubWs.send(JSON.stringify(payload));
   }
 }
 
-async function stopTikTokSession(emitStatus = true) {
+async function stopTikTokSession(emitStatus = true, reason = '') {
   activeSessionToken += 1;
   const fiberToStop = activeFiber;
   activeFiber = null;
@@ -106,12 +112,38 @@ async function stopTikTokSession(emitStatus = true) {
   }
 
   if (emitStatus) {
-    sendToHub({
+    const statusPayload = {
       type: 'status',
       status: 'disconnected',
       platform: 'tiktok'
-    });
+    };
+    if (reason) statusPayload.reason = reason;
+    sendToHub(statusPayload);
   }
+}
+
+function classifySocialEvent(ev) {
+  if (!ev || typeof ev !== 'object') return 'unknown';
+
+  if (ev.action === 3 || ev.action === '3') return 'share';
+  if (ev.action === 1 || ev.action === '1') return 'follow';
+
+  const displayTextObj = ev.displayText && typeof ev.displayText === 'object' ? ev.displayText : null;
+  const commonDisplayObj = ev.common?.displayText && typeof ev.common.displayText === 'object' ? ev.common.displayText : null;
+  const textCandidates = [
+    typeof ev.action === 'string' ? ev.action : '',
+    typeof ev.displayType === 'string' ? ev.displayType : '',
+    typeof ev.displayText === 'string' ? ev.displayText : '',
+    typeof ev.label === 'string' ? ev.label : '',
+    displayTextObj?.key || '',
+    displayTextObj?.defaultPattern || '',
+    commonDisplayObj?.key || '',
+    commonDisplayObj?.defaultPattern || ''
+  ].filter(Boolean).join(' ').toLowerCase();
+
+  if (textCandidates.includes('share') || textCandidates.includes('bagikan')) return 'share';
+  if (textCandidates.includes('follow') || textCandidates.includes('ikuti')) return 'follow';
+  return 'unknown';
 }
 
 function buildDeterministicMsgId(ts, uniqueId, comment) {
@@ -197,6 +229,52 @@ function handleTikliveEvent(ev) {
       });
       break;
 
+    case 'share':
+      sendToHub({
+        type: 'share',
+        platform: 'tiktok',
+        data: {
+          uniqueId: ev.user?.uniqueId || ev.uniqueId || '',
+          nickname: ev.user?.nickname || ev.user?.uniqueId || ev.nickname || 'Penonton TikTok',
+          profilePictureUrl: ev.user?.profilePictureUrl || '',
+          timestamp: Number(ev.timestamp || ev.createTime) || Date.now()
+        }
+      });
+      break;
+
+    case 'social': {
+      const kind = classifySocialEvent(ev);
+      if (kind === 'share') {
+        sendToHub({
+          type: 'share',
+          platform: 'tiktok',
+          data: {
+            uniqueId: ev.user?.uniqueId || ev.uniqueId || '',
+            nickname: ev.user?.nickname || ev.user?.uniqueId || ev.nickname || 'Penonton TikTok',
+            profilePictureUrl: ev.user?.profilePictureUrl || '',
+            timestamp: Number(ev.timestamp || ev.createTime) || Date.now()
+          }
+        });
+      } else if (kind === 'follow') {
+        sendToHub({
+          type: 'follow',
+          platform: 'tiktok',
+          data: {
+            uniqueId: ev.user?.uniqueId || ev.uniqueId || '',
+            nickname: ev.user?.nickname || ev.user?.uniqueId || ev.nickname || 'Follower Baru',
+            profilePictureUrl: ev.user?.profilePictureUrl || ''
+          }
+        });
+      } else {
+        const subKey = `social:${String(ev.action || ev.displayType || 'unknown')}`;
+        if (!seenUnknownEventTypes.has(subKey)) {
+          seenUnknownEventTypes.add(subKey);
+          console.log(`[Sidecar] Tipe event social tidak dikenal (dicatat sekali): ${subKey}`);
+        }
+      }
+      break;
+    }
+
     case 'viewers':
       sendToHub({
         type: 'viewers',
@@ -209,8 +287,17 @@ function handleTikliveEvent(ev) {
 
     case 'streamEnd':
       console.log('[Sidecar] Stream TikTok telah berakhir.');
-      stopTikTokSession(true);
+      stopTikTokSession(true, 'streamEnd');
       break;
+
+    default: {
+      const unknownType = String(ev.type);
+      if (!seenUnknownEventTypes.has(unknownType)) {
+        seenUnknownEventTypes.add(unknownType);
+        console.log(`[Sidecar] Tipe event tiklive tidak dikenal (dicatat sekali): ${unknownType}`);
+      }
+      break;
+    }
   }
 }
 
@@ -334,5 +421,18 @@ async function startTikTokSession(username) {
   activeFiber = Effect.runFork(program);
 }
 
-// Mulai hub listener
-connectToRustHub();
+// Mulai hub listener hanya saat dijalankan langsung sebagai proses sidecar
+if (require.main === module) {
+  connectToRustHub();
+}
+
+module.exports = {
+  handleTikliveEvent,
+  classifySocialEvent,
+  _setSendToHubForTest(fn) {
+    sendToHubOverride = fn;
+  },
+  _resetForTest() {
+    seenUnknownEventTypes.clear();
+  }
+};

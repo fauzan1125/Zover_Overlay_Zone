@@ -272,6 +272,65 @@ body {
   font-size: 0.6875rem;
 }
 
+.sidebar-dock-shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--ot-radius-md);
+  background: var(--ot-surface);
+  border: 1px solid var(--ot-border);
+  color: var(--ot-text-main);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.sidebar-dock-shortcut .sidebar-dock-icon {
+  color: var(--ot-text-muted);
+  transition: color 0.15s ease;
+}
+
+.sidebar-dock-shortcut .sidebar-dock-indicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4B5563;
+  flex-shrink: 0;
+}
+
+.sidebar-dock-shortcut:hover {
+  background: var(--ot-surface-high);
+  border-color: #374151;
+  color: #FFFFFF;
+}
+
+.sidebar-dock-shortcut:hover .sidebar-dock-icon {
+  color: #FFFFFF;
+}
+
+.sidebar-dock-shortcut.active {
+  background: var(--ot-primary-dark);
+  border-color: var(--ot-primary);
+  color: #FFFFFF;
+}
+
+.sidebar-dock-shortcut.active .sidebar-dock-icon {
+  color: #FFFFFF;
+}
+
+.sidebar-dock-shortcut.active .sidebar-dock-indicator {
+  background: #3DDC84;
+}
+
+.sidebar-dock-shortcut:focus-visible {
+  outline: 2px solid var(--ot-primary);
+  outline-offset: 2px;
+}
+
 .sidebar-coffee-link {
   display: flex;
   align-items: center;

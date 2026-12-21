@@ -26,6 +26,22 @@ class Application {
     this.liveChatKey = 'chat_overlay_mbak_google_live_chat';
     this.seenMessageIds = new Set();
     this.seenAlertIds = new Set();
+    this.connectionStates = {
+      kick: 'disconnected',
+      youtube: 'disconnected',
+      tiktok: 'disconnected',
+      tikfinity: 'disconnected'
+    };
+    this.chatTimestamps = {
+      youtube: [],
+      tiktok: [],
+      kick: []
+    };
+    this.taptapHistory = [];
+    this.liveStartedAt = null;
+    this.statsTimer = null;
+    this.dockStateTimer = null;
+    this.dockVisibilityHandler = null;
 
     // Default Configuration State
     this.config = {
@@ -211,14 +227,23 @@ class Application {
       });
     };
 
+    const onShare = (shareData) => this.handleIncomingShare(shareData);
+    const onTikFinityShare = (shareData) => {
+      if (this.tiktok && typeof this.tiktok.processShareEvent === 'function') {
+        this.tiktok.processShareEvent(shareData);
+      } else {
+        this.handleIncomingShare(shareData);
+      }
+    };
+
     this.kick = new KickConnector(onChatMessage, onStatusUpdate, onAlert);
     this.youtube = new YouTubeConnector(onChatMessage, onStatusUpdate, onAlert);
-    this.tiktok = new TikTokConnector(onChatMessage, onStatusUpdate, onAlert, onViewCount);
+    this.tiktok = new TikTokConnector(onChatMessage, onStatusUpdate, onAlert, onViewCount, onShare);
     // TikFinity opsional: follow, viewers, like, gift sudah tersedia lewat bridge TikTok native.
     // Connector hanya dibuat bila config.tikfinityEnabled = true (lihat syncTikfinity)
     this.tikfinity = null;
     this.tikfinityHandlers = (typeof TikFinityConnector !== 'undefined')
-      ? { onAlert, onViewCount, onStatusUpdate }
+      ? { onAlert, onViewCount, onStatusUpdate, onShare: onTikFinityShare }
       : null;
 
     if (this.isOverlayMode) {
@@ -330,6 +355,8 @@ class Application {
         this.renderRunningTextSlideCards();
         this.syncTikfinity();
         this.initAutoUpdater();
+        this.startStatsReporting();
+        this.startDockStatePolling();
       } else {
         // If in OBS Overlay mode, poll the backend config every 5 seconds to sync settings live
         setInterval(() => this.pollOverlayConfig(), 5000);
@@ -452,8 +479,8 @@ class Application {
       && Boolean(this.tikfinityHandlers)
       && Boolean(this.config.tiktokUsername);
     if (want && !this.tikfinity) {
-      const { onAlert, onViewCount, onStatusUpdate } = this.tikfinityHandlers;
-      this.tikfinity = new TikFinityConnector(onAlert, onViewCount, onStatusUpdate);
+      const { onAlert, onViewCount, onStatusUpdate, onShare } = this.tikfinityHandlers;
+      this.tikfinity = new TikFinityConnector(onAlert, onViewCount, onStatusUpdate, onShare);
       const step = this.config.alerts?.tiktok_like?.milestoneStep;
       if (step && typeof this.tikfinity.setMilestoneStep === 'function') {
         this.tikfinity.setMilestoneStep(step);
@@ -521,6 +548,10 @@ class Application {
 
     if (this.seenMessageIds.has(msgId)) return;
     this.seenMessageIds.add(msgId);
+
+    if (!chatData.isHistory) {
+      this.recordChatTimestamp(chatData.platform, Date.now());
+    }
 
     this.logActivity(`${chatData.platform} • ${rawUser}: ${rawMsg}`, 'chat');
 
@@ -761,8 +792,244 @@ class Application {
     this.broadcastEventToServer(payload);
   }
 
+  handleIncomingShare(shareData) {
+    if (!shareData) return;
+    const uName = shareData.user || shareData.uniqueId || 'Penonton TikTok';
+    this.logActivity(`TIKTOK SHARE • ${uName} membagikan live!`, 'ok');
+
+    if (!this.isOverlayMode) {
+      this.broadcastEventToServer({
+        type: 'SHARE_EVENT',
+        id: shareData.id || `tt_share_${shareData.uniqueId || uName}_${shareData.timestamp || Date.now()}`,
+        platform: shareData.platform || 'tiktok',
+        data: shareData,
+        timestamp: Number(shareData.timestamp) || Date.now()
+      });
+    }
+  }
+
+  recordChatTimestamp(platform, nowMs = Date.now()) {
+    const key = String(platform || '').toLowerCase();
+    if (!this.chatTimestamps[key]) {
+      this.chatTimestamps[key] = [];
+    }
+    const list = this.chatTimestamps[key];
+    list.push(nowMs);
+    const cutoff = nowMs - 60000;
+    while (list.length > 0 && list[0] <= cutoff) {
+      list.shift();
+    }
+    if (list.length > 5000) {
+      list.splice(0, list.length - 5000);
+    }
+  }
+
+  getChatRatePerMin(platform, nowMs = Date.now()) {
+    const key = String(platform || '').toLowerCase();
+    const list = this.chatTimestamps[key];
+    if (!Array.isArray(list) || list.length === 0) return 0;
+    const cutoff = nowMs - 60000;
+    while (list.length > 0 && list[0] <= cutoff) {
+      list.shift();
+    }
+    return list.length;
+  }
+
+  computeTapTapDeltaPerMin(currentLikes, nowMs = Date.now()) {
+    const likes = Math.max(0, Number(currentLikes) || 0);
+    const last = this.taptapHistory.length > 0 ? this.taptapHistory[this.taptapHistory.length - 1] : null;
+    if (last && likes < last.likes) {
+      this.taptapHistory = [];
+    }
+    const tail = this.taptapHistory.length > 0 ? this.taptapHistory[this.taptapHistory.length - 1] : null;
+    if (tail && nowMs <= tail.ts) {
+      tail.likes = likes;
+    } else {
+      this.taptapHistory.push({ ts: nowMs, likes });
+    }
+
+    const targetTs = nowMs - 60000;
+    let ref = this.taptapHistory[0];
+    let dropBeforeIdx = 0;
+    for (let i = 0; i < this.taptapHistory.length; i++) {
+      if (this.taptapHistory[i].ts <= targetTs) {
+        ref = this.taptapHistory[i];
+        dropBeforeIdx = i;
+      } else {
+        break;
+      }
+    }
+    if (dropBeforeIdx > 0) {
+      this.taptapHistory.splice(0, dropBeforeIdx);
+    }
+    if (this.taptapHistory.length > 600) {
+      this.taptapHistory.splice(0, this.taptapHistory.length - 600);
+    }
+
+    return Math.max(0, likes - (ref ? ref.likes : likes));
+  }
+
+  buildStatsSnapshot(nowMs = Date.now()) {
+    const ytConnected = this.connectionStates.youtube === 'connected';
+    const ttConnected = this.connectionStates.tiktok === 'connected' || Boolean(this.tiktok && this.tiktok.isConnected);
+
+    const ytStats = (this.viewcount && typeof this.viewcount.getYouTubeStats === 'function')
+      ? this.viewcount.getYouTubeStats()
+      : { viewers: null, viewers_updated_at: null };
+
+    const ttViewers = (this.viewcount && this.viewcount.counts && typeof this.viewcount.counts.tiktok === 'number')
+      ? Math.max(0, Math.floor(this.viewcount.counts.tiktok))
+      : 0;
+
+    const taptapSession = (this.tiktok && typeof this.tiktok.accumulatedLikes === 'number')
+      ? Math.max(0, Math.floor(this.tiktok.accumulatedLikes))
+      : 0;
+    const taptapDelta = this.computeTapTapDeltaPerMin(taptapSession, nowMs);
+    const followSession = (this.tiktok && typeof this.tiktok.followSessionCount === 'number')
+      ? Math.max(0, Math.floor(this.tiktok.followSessionCount))
+      : 0;
+    const shareSession = (this.tiktok && typeof this.tiktok.shareSessionCount === 'number')
+      ? Math.max(0, Math.floor(this.tiktok.shareSessionCount))
+      : 0;
+
+    const startCandidates = [this.liveStartedAt, this.tiktok ? this.tiktok.liveStartedAt : null]
+      .filter((v) => typeof v === 'number' && isFinite(v) && v > 0);
+    const liveStartedAt = startCandidates.length > 0 ? Math.min(...startCandidates) : null;
+
+    return {
+      yt: {
+        connected: ytConnected,
+        viewers: ytStats.viewers,
+        viewers_updated_at: ytStats.viewers_updated_at,
+        chat_rate_per_min: this.getChatRatePerMin('youtube', nowMs)
+      },
+      tt: {
+        connected: ttConnected,
+        viewers: ttViewers,
+        taptap_session: taptapSession,
+        taptap_delta_per_min: taptapDelta,
+        follow_session: followSession,
+        share_session: shareSession,
+        chat_rate_per_min: this.getChatRatePerMin('tiktok', nowMs)
+      },
+      live_started_at: liveStartedAt,
+      updated_at: Math.floor(nowMs / 1000)
+    };
+  }
+
+  postStatsSnapshot(nowMs = Date.now()) {
+    if (this.isOverlayMode || typeof fetch !== 'function') return;
+    try {
+      const snapshot = this.buildStatsSnapshot(nowMs);
+      const url = this.getConfigApiUrl().replace('/api/config', '/api/stats');
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(snapshot)
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  startStatsReporting() {
+    if (this.isOverlayMode || this.statsTimer) return;
+    this.statsTimer = setInterval(() => this.postStatsSnapshot(), 5000);
+  }
+
+  stopStatsReporting() {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+
+  applyDockShortcutState(state) {
+    const btn = document.getElementById('btn-central-dock-shortcut');
+    if (!btn) return;
+    const isActive = Boolean(state && state.running && state.visible);
+    if (isActive) {
+      btn.classList.add('active');
+    } else {
+      btn.classList.remove('active');
+    }
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  }
+
+  toggleCentralDock() {
+    if (this.isOverlayMode || typeof fetch !== 'function') return;
+    try {
+      const url = this.getConfigApiUrl().replace('/api/config', '/api/dock/control');
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'toggle' })
+      })
+        .then(() => {
+          setTimeout(() => this.pollDockState(), 250);
+        })
+        .catch(() => {});
+    } catch (_) {}
+  }
+
+  pollDockState() {
+    if (this.isOverlayMode || typeof fetch !== 'function') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    try {
+      const url = this.getConfigApiUrl().replace('/api/config', '/api/dock/state');
+      fetch(url, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data) this.applyDockShortcutState(data);
+        })
+        .catch(() => {});
+    } catch (_) {}
+  }
+
+  startDockStatePolling() {
+    if (this.isOverlayMode || this.dockStateTimer) return;
+    this.pollDockState();
+    this.dockStateTimer = setInterval(() => this.pollDockState(), 2000);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !this.dockVisibilityHandler) {
+      this.dockVisibilityHandler = () => {
+        if (!document.hidden) {
+          this.pollDockState();
+        }
+      };
+      document.addEventListener('visibilitychange', this.dockVisibilityHandler);
+    }
+  }
+
+  stopDockStatePolling() {
+    if (this.dockStateTimer) {
+      clearInterval(this.dockStateTimer);
+      this.dockStateTimer = null;
+    }
+    if (this.dockVisibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.dockVisibilityHandler);
+      this.dockVisibilityHandler = null;
+    }
+  }
+
+  closeStatsSessionOnExit() {
+    if (this.isOverlayMode) return;
+    try {
+      const url = this.getConfigApiUrl().replace('/api/config', '/api/sessions/close');
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        navigator.sendBeacon(url, '{}');
+      } else if (typeof fetch === 'function') {
+        fetch(url, { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   handleStatusUpdate(status) {
     const { platform, state, message } = status;
+    const prevState = this.connectionStates[platform];
+    this.connectionStates[platform] = state;
+
+    if ((platform === 'youtube' || platform === 'tiktok') && state === 'connected' && !this.liveStartedAt) {
+      this.liveStartedAt = Math.floor(Date.now() / 1000);
+    }
+
     this.logActivity(`[${platform}] ${message || state}`, state === 'connected' ? 'ok' : (state === 'disconnected' ? 'err' : 'warn'));
 
     if (this.isOverlayMode) return;
@@ -775,6 +1042,10 @@ class Application {
     }
     if (text) {
       text.innerText = message || state;
+    }
+
+    if (prevState !== state && (platform === 'youtube' || platform === 'tiktok')) {
+      this.postStatsSnapshot();
     }
   }
 
@@ -1014,6 +1285,10 @@ class Application {
     backdrop?.addEventListener('click', () => {
       sidebar?.classList.remove('open');
       backdrop?.classList.remove('active');
+    });
+
+    document.getElementById('btn-central-dock-shortcut')?.addEventListener('click', () => {
+      this.toggleCentralDock();
     });
 
     // Kick Connect Button
@@ -2278,6 +2553,15 @@ if (typeof window !== 'undefined') {
         }
         if (window.app.tts && typeof window.app.tts.stop === 'function') {
           window.app.tts.stop();
+        }
+        if (typeof window.app.stopStatsReporting === 'function') {
+          window.app.stopStatsReporting();
+        }
+        if (typeof window.app.stopDockStatePolling === 'function') {
+          window.app.stopDockStatePolling();
+        }
+        if (typeof window.app.closeStatsSessionOnExit === 'function') {
+          window.app.closeStatsSessionOnExit();
         }
       }
     } catch (_) {}
